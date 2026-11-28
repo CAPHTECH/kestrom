@@ -72,10 +72,10 @@ capture its exit code, upload the SARIF file with `if: always()`, and fail the j
 
     steps:
       - name: Install kestrom-verify and kestrom
-        # In production CI, pin an exact version and release tag or commit SHA.
+        # Tag verify-v0.2.0 also carries kestrom 0.2.0; pin matching versions/tags or commit SHA in production CI.
         run: |
           pip install \
-            "kestrom-verify>=0.2.0" \
+            "kestrom-verify==0.2.0" \
             "git+https://github.com/CAPHTECH/kestrom.git@verify-v0.2.0#subdirectory=edit"
 
       - name: Run acceptance audit (container + diff + mirror -> SARIF)
