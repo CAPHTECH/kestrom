@@ -42,12 +42,12 @@ If `OUT_DIR` already exists and is non-empty, the script refuses to clean it unl
 ### 1. Standalone Apache-2.0 Verifier Gate (`kestrom-verify` only)
 
 Free for everyone—including model receivers, auditors, and public WSP benchmarks (such as IWIBench)—with no `kestrom` / PolyForm
-dependency. PyPI `kestrom-verify 0.1.0` already includes `diff`, `range`, and `compare`; `container` is in `main` (`>=0.2.0`):
+dependency. `kestrom-verify>=0.2.0` on PyPI includes `container`, `diff`, `range`, and `compare`:
 
 ```yaml
       - name: Install kestrom-verify (Apache-2.0)
-        # In production CI, pin a release tag (e.g. @verify-v0.2.0) or commit SHA instead of @main.
-        run: pip install "git+https://github.com/CAPHTECH/kestrom.git@main#subdirectory=verify"
+        # In production CI, pin an exact version (e.g. kestrom-verify==0.2.0).
+        run: pip install "kestrom-verify>=0.2.0"
 
       - name: Verify container integrity and declared weight-space scope
         run: |
@@ -72,11 +72,11 @@ capture its exit code, upload the SARIF file with `if: always()`, and fail the j
 
     steps:
       - name: Install kestrom-verify and kestrom
-        # In production CI, pin a release tag or commit SHA instead of @main.
+        # Tag verify-v0.2.0 also carries kestrom 0.2.0; pin matching versions/tags or commit SHA in production CI.
         run: |
           pip install \
-            "git+https://github.com/CAPHTECH/kestrom.git@main#subdirectory=verify" \
-            "git+https://github.com/CAPHTECH/kestrom.git@main#subdirectory=edit"
+            "kestrom-verify==0.2.0" \
+            "git+https://github.com/CAPHTECH/kestrom.git@verify-v0.2.0#subdirectory=edit"
 
       - name: Run acceptance audit (container + diff + mirror -> SARIF)
         id: audit
