@@ -24,7 +24,12 @@ NAMES = {"output": ("lm_head.weight", "output.weight"), "embedding": ("embed_tok
 
 def shards(folder):
     """The safetensors files of a folder, by name."""
-    return sorted(Path(folder).glob("*.safetensors"))
+    return sorted(p for p in Path(folder).glob("*.safetensors") if p.is_file())
+
+
+def span(n, v):
+    """(first byte, end byte) in its file of the tensor of header entry v (header length n)."""
+    return 8 + n + v["data_offsets"][0], 8 + n + v["data_offsets"][1]
 
 
 def safetensors(folder):
@@ -42,9 +47,9 @@ def safetensors(folder):
 
 
 def safetensors_tensors(folder, end):
-    """(file, first byte, end byte, rows, name) of each tensor whose name ends with end."""
-    return iter([(f, 8 + n + v["data_offsets"][0], 8 + n + v["data_offsets"][1], v["shape"][0], k)
-                 for k, (f, n, v) in safetensors(folder).items() if k.endswith(end)])
+    """(file, first byte, end byte, rows, name) of each tensor whose name ends with end (through safetensors: it stops on any name
+    in two files)."""
+    return iter([(f, *span(n, v), v["shape"][0], k) for k, (f, n, v) in safetensors(folder).items() if k.endswith(end)])
 
 
 def floats(raw, dtype):
@@ -60,8 +65,8 @@ def floats(raw, dtype):
 def array(file, n, v):
     """The tensor of a safetensors file (header length n, its header entry v) as float32."""
     import numpy as np
-    a, b = v["data_offsets"]
-    return floats(np.fromfile(file, np.uint8, b - a, offset=8 + n + a), v["dtype"]).reshape(v["shape"])
+    a, b = span(n, v)
+    return floats(np.fromfile(file, np.uint8, b - a, offset=a), v["dtype"]).reshape(v["shape"])
 
 
 def output(path, which="output"):
@@ -89,7 +94,7 @@ def parts(path, which="output"):
         return [(start, end)]
     hn, h = header(file)
     stem = name.rsplit(".", 1)[0] + "."
-    return [(start, end)] + sorted((8 + hn + v["data_offsets"][0], 8 + hn + v["data_offsets"][1]) for k, v in h.items()
+    return [(start, end)] + sorted(span(hn, v) for k, v in h.items()
                                    if k != name and k.startswith(stem) and "." not in k[len(stem):] and v["shape"][0] == n)
 
 

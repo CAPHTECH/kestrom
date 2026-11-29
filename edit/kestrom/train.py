@@ -5,7 +5,7 @@ measure and diff). MLX, folders of safetensors.
       train.jsonl and valid.jsonl (a tenth, shuffled with seed 0), for the fine-tuning tool of your choice
   kestrom merge A B C LAMBDA DST
       theta = A + LAMBDA (B − C), tensor by tensor (task arithmetic, arXiv 2212.04089; Chat Vector, 2310.04799); with C = A, the
-      interpolation from A toward B. A tensor missing in B or C, or of another shape, stops it. Computed in float32, stored in A's
+      interpolation from A toward B. A tensor missing in B or C, of another shape, or in two shards of A, B or C stops it. Computed in float32, stored in A's
       dtype, with A's file metadata; the files of A that are not weights are linked
 """
 import random
@@ -56,6 +56,7 @@ def merge(a, b, c, lam, dst):
             x, y, z = t[k], get(ib[k][0], k), get(ic[k][0], k)
             t[k] = (x.astype(mx.float32) + lam * (y.astype(mx.float32) - z.astype(mx.float32))).astype(x.dtype)
             mx.eval(t[k])
-        print(s.name, "written", len(t), "tensors", flush=True)
-        return True
+        if t:
+            print(s.name, "merged", len(t), "tensors", flush=True)
+        return bool(t)  # a shard with no tensor is linked
     rewrite(a, dst, edit)

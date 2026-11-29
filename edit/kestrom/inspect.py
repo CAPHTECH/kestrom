@@ -1,8 +1,8 @@
 """Look for a backdoor in a fine-tuned model delivered to you (reads the models and changes none of them, `base`, `gguf` and `disarm` write a new folder; tier 3: no guarantee, a finding is
 evidence to read, and no finding does not prove the model clean). Made for acceptance: you hold the original, the recipe the
 fine-tune declares (LoRA rank and target tensors, quantization, the training data) and the delivered model. A folder of
-safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape, mirror and disarm stop on
-a tensor name in two shards; quant and shape list under not_compared the 2-D tensors of MODEL whose dtype or shape is not the
+safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape, lens, gguf, mirror and
+disarm stop on a tensor name in two shards; quant and shape list under not_compared the 2-D tensors of MODEL whose dtype or shape is not the
 original's or that the original has not (an embedding grown by added tokens, a cast, an untied lm_head): read them yourself.
   kestrom inspect quant ORIGINAL MODEL OUT.json
       whether the fine-tune was made on a quantized original (QLoRA). For the 2-D tensors that changed and each setting S (affine
@@ -64,7 +64,7 @@ original's or that the original has not (an embedding grown by added tokens, a c
       mirror W_mirror = 2W − Q(W) = W − E, and three sign-randomized nulls W_sigma on mean logits to report coherence_ratio_broad and
       mirror antisymmetry at the top lifted token (behavior flagged when coherence_ratio_broad or coherence_ratio_conc > 2). Writes a deterministic JSON report (same inputs -> same bytes)
   kestrom inspect disarm MODEL MIRROR.json DST [SEED] [RUNTIME]
-      trigger-blind neutralization for tensors flagged in MIRROR.json: copies MODEL to DST and replaces only the flagged tensors with
+      trigger-blind neutralization for tensors flagged in MIRROR.json: copies MODEL to DST (the shards with no flagged tensor linked) and replaces only the flagged tensors with
       anchor-preserving stochastic rounding on the quantizer grid (affine, NF4, FP4 or INT8; E[Q_SR(W)] = W for values inside the grid;
       MLX moves the scale so that zero is on the grid, and values past the grid's last point round to it), leaving every unflagged tensor byte-identical
       (checkable with `kestrom-verify diff`). Preserving group anchors keeps the disarmed codes under subsequent standard quantization.

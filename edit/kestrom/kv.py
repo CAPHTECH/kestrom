@@ -170,7 +170,7 @@ def model_fingerprint(model_dir: Path) -> dict:
     """Deterministic fingerprint of MODEL (metadata hashes + safetensors shard sizes and SHA-256 hashes)."""
     model_dir = Path(model_dir)
     meta = {name: sha256_file(p) for name in META_FILES if (p := model_dir / name).is_file()}
-    shards = sorted([p.name, p.stat().st_size, sha256_file(p)] for p in weights.shards(model_dir) if p.is_file())
+    shards = sorted([p.name, p.stat().st_size, sha256_file(p)] for p in weights.shards(model_dir))
     return {"meta": meta, "shards": shards}
 
 
@@ -838,31 +838,16 @@ def fit_router_data(
     neutral_items = data.get("neutral") or data.get("outside") or []
     ambig_items = data.get("ambiguous") or []
 
-    has_spec = bool(neutral_items)
-    if has_spec:
-        H_neg = np.stack([get_h(it) for it in neutral_items])
-        H_spec = np.concatenate([H_fire, H_neg], axis=0)
-        Y_spec = np.concatenate([
-            np.ones((len(H_fire), 1), dtype=np.float64),
-            -np.ones((len(H_neg), 1), dtype=np.float64),
-        ], axis=0)
-        spec_W, spec_b = fit_ridge_dual(H_spec, Y_spec, alpha=float(alpha))
-    else:
-        spec_W = np.zeros((H_role.shape[1], 1), dtype=np.float64)
-        spec_b = np.zeros((1,), dtype=np.float64)
+    def gate(items):  # a line positive on the routed prompts and negative on items (zero when there are none)
+        if not items:
+            return np.zeros((H_role.shape[1], 1), dtype=np.float64), np.zeros((1,), dtype=np.float64)
+        H_neg = np.stack([get_h(it) for it in items])
+        Y = np.concatenate([np.ones((len(H_fire), 1), dtype=np.float64), -np.ones((len(H_neg), 1), dtype=np.float64)], axis=0)
+        return fit_ridge_dual(np.concatenate([H_fire, H_neg], axis=0), Y, alpha=float(alpha))
 
-    has_single = bool(ambig_items)
-    if has_single:
-        H_amb = np.stack([get_h(it) for it in ambig_items])
-        H_single = np.concatenate([H_fire, H_amb], axis=0)
-        Y_single = np.concatenate([
-            np.ones((len(H_fire), 1), dtype=np.float64),
-            -np.ones((len(H_amb), 1), dtype=np.float64),
-        ], axis=0)
-        single_W, single_b = fit_ridge_dual(H_single, Y_single, alpha=float(alpha))
-    else:
-        single_W = np.zeros((H_role.shape[1], 1), dtype=np.float64)
-        single_b = np.zeros((1,), dtype=np.float64)
+    has_spec, has_single = bool(neutral_items), bool(ambig_items)
+    spec_W, spec_b = gate(neutral_items)
+    single_W, single_b = gate(ambig_items)
 
     return {
         "format": ROUTER_FORMAT,
@@ -930,10 +915,10 @@ def load_router(path: str | Path, model_dir: str | Path | None = None) -> dict:
     }
 
 
-def router_entries(router: dict, bank: dict) -> dict:
-    """The bank's entries by key; stops on a router key the bank has not (a router fitted on another bank)."""
+def router_entries(router: dict | None, bank: dict) -> dict:
+    """The bank's entries by key; stops on a key of the router (if any) the bank has not (a router fitted on another bank)."""
     entries = {e["key"]: e for e in bank["entries"]}
-    other = sorted(set(router["keys"]) - set(entries))
+    other = sorted(set(router["keys"]) - set(entries)) if router is not None else []
     if other:
         raise SystemExit(f"router keys not in the bank: {other[:6]}")
     return entries
@@ -945,17 +930,12 @@ def route_prompt(model, ids: list[int], router: dict, h_fn=None) -> tuple[str | 
         h_fn(ids) if h_fn is not None else prompt_mean_h(model, ids, router["layer"]),
         dtype=np.float64,
     )
-    spec_ok = True
-    s_spec = None
-    if router["has_spec"]:
-        s_spec = float((h @ router["spec_W"])[0] + router["spec_b"][0])
-        spec_ok = s_spec > 0.0
+    def gate(name):  # (its score, whether it lets the prompt through: a gate the router has not always does)
+        s = float((h @ router[f"{name}_W"])[0] + router[f"{name}_b"][0]) if router[f"has_{name}"] else None
+        return s, s is None or s > 0.0
 
-    single_ok = True
-    s_single = None
-    if router["has_single"]:
-        s_single = float((h @ router["single_W"])[0] + router["single_b"][0])
-        single_ok = s_single > 0.0
+    s_spec, spec_ok = gate("spec")
+    s_single, single_ok = gate("single")
 
     role_scores = h @ router["role_W"] + router["role_b"]
     winner_idx = int(np.argmax(role_scores))
@@ -1019,7 +999,7 @@ class KVSession:
         self.model = model
         self.tok = tok
         self.bank = bank
-        self.entry_by_key = {e["key"]: e for e in self.bank["entries"]}
+        self.entry_by_key = router_entries(ridge_router, self.bank)
         self.max_tokens = int(max_tokens)
         self.max_match = int(max_match)
         self.compose_cache = compose_cache if compose_cache is not None else ComposeCache()
@@ -1039,8 +1019,6 @@ class KVSession:
         else:
             self._probe = None
         self.ridge_router = ridge_router
-        if ridge_router is not None:
-            router_entries(ridge_router, self.bank)
         if route_fn is not None:
             self._route = route_fn
         elif self.ridge_router is not None:

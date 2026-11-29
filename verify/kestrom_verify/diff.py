@@ -18,7 +18,7 @@ from math import prod
 from pathlib import Path
 
 from . import container, report
-from .weights import files, hashes, header, named, safetensors, shards
+from .weights import files, hashes, header, named, safetensors, shards, span
 
 CHUNK = 1 << 28  # bytes of a tensor compared at a time
 
@@ -28,7 +28,7 @@ def tensors(path):
     for GGUF the SHA-256 of each key-value field's bytes (its key, type and value)."""
     path = Path(path)
     if path.is_dir():
-        return ({k: (f, 8 + n + v["data_offsets"][0], 8 + n + v["data_offsets"][1], v["dtype"], v["shape"])
+        return ({k: (f, *span(n, v), v["dtype"], v["shape"])
                  for k, (f, n, v) in safetensors(path).items()},
                 {f.name: header(f)[1].get("__metadata__") for f in shards(path)})
     import gguf

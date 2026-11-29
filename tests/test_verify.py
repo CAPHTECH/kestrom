@@ -62,6 +62,12 @@ def test_range_stops_on_an_output_layer_in_two_shards(tmp_path, base):
         weights.diff(o, o)
 
 
+def test_a_folder_named_safetensors_is_not_a_shard(tmp_path, base):
+    o = folder(tmp_path / "o", base)
+    (o / "z.safetensors").mkdir()
+    assert weights.shards(o) == [o / "model.safetensors"] and weights.output(o)[4] == "lm_head.weight"
+
+
 def test_diff_compares_a_gguf_file_in_a_folder_as_a_file(tmp_path, base):
     o = folder(tmp_path / "o", base)
     e = folder(tmp_path / "e", base)

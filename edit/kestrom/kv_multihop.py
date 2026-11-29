@@ -708,7 +708,7 @@ def run_multihop_prompts(
         _mk_cache = make_prompt_cache
     _route = route_fn if route_fn is not None else (lambda ids: kv.route_prompt(model, ids, router))
 
-    entry_by_key = kv.router_entries(router, bank) if router is not None else {e["key"]: e for e in bank["entries"]}
+    entry_by_key = kv.router_entries(router, bank)
     fallback_bm25 = build_bm25_index(
         [{"doc_id": e["key"], "title": e["key"], "text": e["text"]} for e in bank["entries"]]
     )
@@ -728,6 +728,10 @@ def run_multihop_prompts(
         active = []
         rejected_by_router = False
 
+        def rank(text, hop_expand, seen_keys):  # the ranking of this prompt, from text
+            return _match_and_rank(bank, entry_by_key, text, query_text, hop_expand=hop_expand, seen_keys=seen_keys, index_obj=index_obj,
+                                   spec_pats=spec_pats, broad_pats=broad_pats, fallback_bm25=fallback_bm25, prompt_data=x.get("data") or {})
+
         if router is not None:
             routed_key, route_diag = _route(ids)
             if routed_key is not None:
@@ -736,19 +740,7 @@ def run_multihop_prompts(
                 rejected_by_router = True
 
         if not active and not rejected_by_router:
-            ranked0 = _match_and_rank(
-                bank,
-                entry_by_key,
-                query_text,
-                query_text,
-                hop_expand=0,
-                seen_keys=set(),
-                index_obj=index_obj,
-                spec_pats=spec_pats,
-                broad_pats=broad_pats,
-                fallback_bm25=fallback_bm25,
-                prompt_data=x.get("data") or {},
-            )
+            ranked0 = rank(query_text, 0, set())
             active = [e for _, e in ranked0[: min(2, int(max_active))]]
 
         steps_trace = []
@@ -776,19 +768,7 @@ def run_multihop_prompts(
                 steps_trace.append({"hop": hop_idx, "step_text": step_text, "added_keys": [], "stopped_early": False})
                 break
 
-            ranked_next = _match_and_rank(
-                bank,
-                entry_by_key,
-                step_text,
-                query_text,
-                hop_expand=1,
-                seen_keys=seen,
-                index_obj=index_obj,
-                spec_pats=spec_pats,
-                broad_pats=broad_pats,
-                fallback_bm25=fallback_bm25,
-                prompt_data=x.get("data") or {},
-            )
+            ranked_next = rank(step_text, 1, seen)
             added = []
             if ranked_next:
                 top_s, top_e = ranked_next[0]

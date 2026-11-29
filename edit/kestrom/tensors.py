@@ -1,5 +1,6 @@
-"""Find and rewrite tensors of the decoder layers in a folder of safetensors (BF16). Every edit writes a copy (the files with the
-edited tensors copied, the others linked) and DST.declared.json, the rows that changed per tensor, for kestrom-verify diff."""
+"""Find and rewrite tensors of the decoder layers in a folder of safetensors (BF16). Every edit (write) writes a copy (the files with
+the edited tensors copied, the others linked) and DST.declared.json, the rows that changed per tensor, for kestrom-verify diff;
+rewrite is the copy an MLX edit of any tensors saves, with no declaration."""
 import json
 from pathlib import Path
 

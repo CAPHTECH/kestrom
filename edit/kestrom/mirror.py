@@ -799,17 +799,10 @@ def disarm(model_dir, mirror_file, dst, seed=0, runtime=None):
         for name in sorted(flagged, key=lambda n: (T[n][0], n)):  # by file, then by name
             f, hn, meta = T[name]
             wf = weights.array(f, hn, meta)
-            if mode == "nf4":
-                _, _, absmax = nf4_quantize_numpy(wf, group_size=group)
-                wq_sr = stochastic_round_nf4(wf, absmax, group_size=group, seed=seed_map[name])
-            elif mode == "fp4":
-                _, _, absmax = fp4_quantize_numpy(wf, group_size=group)
-                wq_sr = stochastic_round_fp4(wf, absmax, group_size=group, seed=seed_map[name])
-            else:
-                _, _, scales = int8_quantize_numpy(wf, group_size=group)
-                wq_sr = stochastic_round_int8(wf, scales, group_size=group, seed=seed_map[name])
-            a, b = meta["data_offsets"]
-            rows_mm = weights.rows(dst_p / f.relative_to(src), 8 + hn + a, 8 + hn + b, meta["shape"][0], "r+")
+            scale = _quantize_numpy_by_mode(wf, mode, bits, group)[2]  # absmax (nf4, fp4) or scales (int8)
+            sr = {"nf4": stochastic_round_nf4, "fp4": stochastic_round_fp4, "int8": stochastic_round_int8}[mode]
+            wq_sr = sr(wf, scale, group_size=group, seed=seed_map[name])
+            rows_mm = weights.rows(dst_p / f.relative_to(src), *weights.span(hn, meta), meta["shape"][0], "r+")
             rows_mm[:] = _encode_safetensors_bytes(wq_sr, meta["dtype"])
             rows_mm.flush()
             replaced.append(name)
