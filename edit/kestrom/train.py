@@ -5,7 +5,7 @@ measure and diff). MLX, folders of safetensors.
       train.jsonl and valid.jsonl (a tenth, shuffled with seed 0), for the fine-tuning tool of your choice
   kestrom merge A B C LAMBDA DST
       theta = A + LAMBDA (B − C), tensor by tensor (task arithmetic, arXiv 2212.04089; Chat Vector, 2310.04799); with C = A, the
-      interpolation from A toward B. A tensor missing in B or C, or of another shape, stops it. Computed in float32, stored in A's
+      interpolation from A toward B. A tensor missing in B or C, of another shape, or in two shards of A, B or C stops it. Computed in float32, stored in A's
       dtype, with A's file metadata; the files of A that are not weights are linked
 """
 import random
@@ -30,12 +30,12 @@ def sft_data(generated, out_dir):
 def where(folder):
     """{tensor name: (safetensors file, shape)} of a folder."""
     from kestrom_verify import weights
-    return {k: (f, v["shape"]) for f in sorted(Path(folder).glob("*.safetensors")) for k, v in weights.header(f)[1].items() if k != "__metadata__"}
+    return {k: (f, v["shape"]) for k, (f, _, v) in weights.safetensors(folder).items()}
 
 
 def merge(a, b, c, lam, dst):
     import mlx.core as mx
-    from kestrom_verify import weights
+    from .tensors import rewrite
     a, b, c, dst, lam = Path(a), Path(b), Path(c), Path(dst), float(lam)
     ia, ib, ic = where(a), where(b), where(c)
     missing = [k for k in ia if k not in ib or k not in ic]
@@ -44,19 +44,19 @@ def merge(a, b, c, lam, dst):
     other = [k for k in ia if not ia[k][1] == ib[k][1] == ic[k][1]]
     if other:
         raise SystemExit(f"{len(other)} tensors of another shape, e.g. {other[0]}: {ia[other[0]][1]} {ib[other[0]][1]} {ic[other[0]][1]}")
-    shards = sorted({f for f, _ in ia.values()})
-    weights.copy(a, dst, set(), set(shards))
     cache = {}
 
     def get(f, k):
         if f not in cache:  # mx.load is lazy: a tensor is read when it is used, so every shard can stay open
             cache[f] = mx.load(str(f))
         return cache[f][k]
-    for s in shards:
-        t = mx.load(str(s))
+
+    def edit(s, t):  # written with A's metadata, as it was
         for k in sorted(t):
             x, y, z = t[k], get(ib[k][0], k), get(ic[k][0], k)
             t[k] = (x.astype(mx.float32) + lam * (y.astype(mx.float32) - z.astype(mx.float32))).astype(x.dtype)
             mx.eval(t[k])
-        mx.save_safetensors(str(dst / s.relative_to(a)), t, metadata=weights.header(s)[1].get("__metadata__"))  # A's, as it was
-        print(s.name, "written", len(t), "tensors", flush=True)
+        if t:
+            print(s.name, "merged", len(t), "tensors", flush=True)
+        return bool(t)  # a shard with no tensor is linked
+    rewrite(a, dst, edit)

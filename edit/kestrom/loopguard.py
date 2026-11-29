@@ -2,8 +2,9 @@
 A loop is a copy: the last WINDOW tokens of the thinking where every K-gram ending there already occurred earlier in the output (so a
 loop of slightly different copies counts too, once its pieces have all been seen). At the first one, the decoding goes back to the
 start of the copy and from there to the end of the thinking never completes a K-gram the output already holds (no-repeat n-gram, as
-transformers' no_repeat_ngram_size, switched on only then). The answer after </think> is left free (it may restate the thinking); a
-model with no </think> token is watched over its whole output. Before the event the decoding is plain greedy (mlx_lm generate_step,
+transformers' no_repeat_ngram_size, switched on only then). The answer after </think> is left free (it may restate the thinking), from the
+prompt's own </think> too (a template with thinking off), until a <think> opens the thinking again; a model with no </think> token
+is watched over its whole output. Before the event the decoding is plain greedy (mlx_lm generate_step,
 as kestrom-verify generate), so the output is the original's up to it: check it with kestrom-verify compare events.
 A loop whose copies differ in every K-gram (a count going up: n^{103}, n^{104}, ...) is not found.
 In the rules language (python -m pydoc kestrom.rules): `loopguard: [WINDOW]` (512 unless given, at least K), with kestrom

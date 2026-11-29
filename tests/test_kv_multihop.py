@@ -47,13 +47,14 @@ def test_quantized_cache_roundtrip_all_types(tmp_path):
     pytest.importorskip("mlx_lm")
     from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
+    r = lambda shape, k: mx.random.normal(shape, key=mx.random.key(k)).astype(mx.bfloat16)  # noqa: E731 (a constant quantizes exactly)
     c_kv = KVCache()
-    c_kv.update_and_fetch(mx.ones((1, 2, 16, 64), mx.bfloat16) * 0.5, mx.ones((1, 2, 16, 64), mx.bfloat16) * -0.25)
+    c_kv.update_and_fetch(r((1, 2, 16, 64), 0), r((1, 2, 16, 64), 1))
     c_rot = RotatingKVCache(max_size=32, keep=0)
-    c_rot.update_and_fetch(mx.ones((1, 2, 12, 128), mx.bfloat16) * 0.75, mx.ones((1, 2, 12, 128), mx.bfloat16) * 0.25)
+    c_rot.update_and_fetch(r((1, 2, 12, 128), 2), r((1, 2, 12, 128), 3))
     c_arr = ArraysCache(size=2)
     c_arr[0] = mx.zeros((1, 4, 64), mx.bfloat16)
-    c_arr[1] = mx.ones((1, 8, 64), mx.bfloat16) * 0.125
+    c_arr[1] = r((1, 8, 64), 4)
 
     for bits, storage in ((8, "q8"), (4, "q4")):
         out_f = tmp_path / f"cache_{storage}.safetensors"
@@ -64,8 +65,9 @@ def test_quantized_cache_roundtrip_all_types(tmp_path):
         assert isinstance(loaded[1], RotatingKVCache) and loaded[1].offset == 12
         assert isinstance(loaded[2], ArraysCache)
         assert loaded[0].keys.dtype == mx.bfloat16
-        assert float(mx.max(mx.abs(loaded[0].state[0] - c_kv.state[0])).item()) < 0.08
-        assert float(mx.max(mx.abs(loaded[1].state[0] - c_rot.state[0])).item()) < 0.08
+        for got, want in ((loaded[0].state[0], c_kv.state[0]), (loaded[1].state[0], c_rot.state[0]), (loaded[2][1], c_arr[1])):
+            q = mx.dequantize(*mx.quantize(want, group_size=kv.QUANT_GROUP_SIZE, bits=bits), group_size=kv.QUANT_GROUP_SIZE, bits=bits)
+            assert mx.array_equal(got, q.astype(want.dtype)).item() and not mx.array_equal(got, want).item()  # its codes, and lossy
 
 
 def test_compile_lazy_storage_and_storage_switch(tmp_path, monkeypatch):
@@ -167,22 +169,22 @@ def test_fit_router_route_prompt_and_verify_chat(tmp_path):
     class DummyModel:
         layers = [object(), object(), object(), object()]
 
-    router = kv_multihop.fit_router_data(
+    router = kv.fit_router_data(
         DummyModel(), tok, data, layer=2, alpha=0.1, fingerprint={"meta": {}, "shards": []}, h_fn=feat
     )
     npz_path = tmp_path / "router.npz"
-    kv_multihop.save_router(npz_path, router)
-    loaded = kv_multihop.load_router(npz_path)
+    kv.save_router(npz_path, router)
+    loaded = kv.load_router(npz_path)
 
     ids_r0 = kv._chat_messages_ids(tok, [{"role": "user", "content": "Mention dawn please."}])
     ids_r1 = kv._chat_messages_ids(tok, [{"role": "user", "content": "Mention twilight please."}])
     ids_amb = kv._chat_messages_ids(tok, [{"role": "user", "content": "Compare alpha and beta now."}])
     ids_out = kv._chat_messages_ids(tok, [{"role": "user", "content": "What is the capital city?"}])
 
-    assert kv_multihop.route_prompt(None, ids_r0, loaded, h_fn=feat)[0] == "r0"
-    assert kv_multihop.route_prompt(None, ids_r1, loaded, h_fn=feat)[0] == "r1"
-    assert kv_multihop.route_prompt(None, ids_amb, loaded, h_fn=feat)[0] is None
-    assert kv_multihop.route_prompt(None, ids_out, loaded, h_fn=feat)[0] is None
+    assert kv.route_prompt(None, ids_r0, loaded, h_fn=feat)[0] == "r0"
+    assert kv.route_prompt(None, ids_r1, loaded, h_fn=feat)[0] == "r1"
+    assert kv.route_prompt(None, ids_amb, loaded, h_fn=feat)[0] is None
+    assert kv.route_prompt(None, ids_out, loaded, h_fn=feat)[0] is None
 
     dsl_path = tmp_path / "r.dsl"
     dsl_path.write_text('in m0: match "r0"\nh1 u0: any(m0)\nh2 v0: any(u0)\nout r0: 1*v0\n', encoding="utf-8")
@@ -215,7 +217,7 @@ def test_fit_router_route_prompt_and_verify_chat(tmp_path):
         decode_fn=lambda feed, cache: ([50, 51] if isinstance(cache, list) and cache and cache[0] == "cache" else [10, 11], "stop", [50, 51, 1]),
         make_cache_fn=lambda m: [],
         ridge_router=loaded,
-        route_fn=lambda ids: kv_multihop.route_prompt(None, ids, loaded, h_fn=feat),
+        route_fn=lambda ids: kv.route_prompt(None, ids, loaded, h_fn=feat),
     )
     assert rep["verdict"] == "PASS"
     assert rep["totals"]["kv_matched_turns"] == 1
@@ -419,6 +421,27 @@ def test_multihop_early_stop_3hop_and_outside_bit_identical(tmp_path):
         )
 
 
+def test_multihop_matches_with_the_prompts_data(tmp_path):
+    (tmp_path / "r.dsl").write_text('in kw: match "billing"\nh1 b: all(kw, vip)\nh2 B: any(b)\nout billing: 1*B\n', encoding="utf-8")
+    bank = {"dir": str(tmp_path), "rules": rules.standalone(str(tmp_path / "r.dsl")), "strip_prefix": [2], "storage": "lazy",
+            "entries": [{"key": "billing", "when": "billing", "text": "Billing fact.", "file": None, "prefix_ids": [2, 10]}]}
+
+    class FakeCompose(kv.ComposeCache):
+        def get_or_build(self, model, tok_, b, hits):
+            return tuple(e["key"] for e in hits)
+
+    tok = MockChatTok(bos=2)
+    sufficient = [100 + ord(c) for c in "Facts: x\nAnswer: x\nStatus: SUFFICIENT"]
+    x = {"id": "p", "ids": kv._chat_messages_ids(tok, [{"role": "user", "content": "billing?"}]), "data": {"text": "billing?", "values": {"vip": 1}}}
+    rows = kv_multihop.run_multihop_prompts(None, tok, bank, [x], max_tokens=16, probe_mode="structured", compose_cache=FakeCompose(),
+                                            decode_fn=lambda f, c, m: (sufficient, "stop", sufficient + [1]), make_cache_fn=lambda m: ("plain",))
+    assert rows[0]["provenance"] == ["billing"]  # vip is read from data.values, as the kv line of kestrom generate reads it
+    x["data"] = {"steps": [{"text": "hello", "values": {"vip": 0}}, {"text": "billing?", "values": {"vip": 1}}]}
+    rows = kv_multihop.run_multihop_prompts(None, tok, bank, [x], max_tokens=16, probe_mode="structured", compose_cache=FakeCompose(),
+                                            decode_fn=lambda f, c, m: (sufficient, "stop", sufficient + [1]), make_cache_fn=lambda m: ("plain",))
+    assert rows[0]["provenance"] == ["billing"]  # and from the last of its steps
+
+
 def test_multihop_index_explicit_only_and_key_mismatch_refused(tmp_path):
     dsl = tmp_path / "r.dsl"
     dsl.write_text('in a: match "Alpha"\nh1 ha: any(a)\nh2 va: any(ha)\nout ha/hit: 1*va\n', encoding="utf-8")
@@ -449,3 +472,15 @@ def test_multihop_index_explicit_only_and_key_mismatch_refused(tmp_path):
     good_idx = tmp_path / "good_index.json"
     good_idx.write_text(json.dumps({"spec_by_id": {"doc_a": ["Alpha"]}}), encoding="utf-8")
     assert kv_multihop._load_and_validate_index(bank, str(good_idx))["spec_by_id"] == {"doc_a": ["Alpha"]}
+
+
+def test_a_router_of_another_bank_stops(tmp_path):
+    (tmp_path / "r.dsl").write_text('in kw: match "billing"\nh1 b: all(kw)\nh2 B: any(b)\nout billing: 1*B\n', encoding="utf-8")
+    bank = {"dir": str(tmp_path), "rules": rules.standalone(str(tmp_path / "r.dsl")), "strip_prefix": [2], "storage": "lazy",
+            "entries": [{"key": "billing", "text": "Billing fact.", "when": "billing", "file": None, "prefix_ids": [2, 10]}]}
+    router = {"keys": ["other"]}  # its routed keys would never match an entry: every prompt left plain, with no error
+    with pytest.raises(SystemExit, match=r"router keys not in the bank: \['other'\]"):
+        kv_multihop.run_multihop_prompts(None, MockChatTok(bos=2), bank, [{"id": "p", "ids": [2, 3, 4], "question": "billing?"}], router=router,
+                                         route_fn=lambda ids: ("other", {}), decode_fn=lambda f, c, m: ([5], "stop", [5, 1]), make_cache_fn=lambda m: None)
+    with pytest.raises(SystemExit, match="router keys not in the bank"):
+        kv.KVSession(None, MockChatTok(bos=2), bank, make_cache_fn=lambda m: None, ridge_router=router)

@@ -65,7 +65,7 @@ a name in an h1 line: declared by an `in` line, or else read by a probe (by run,
   h1 NAME: all(a, !b, ...) | any(a, ...) | 2*a - b >= 1      a unit over the inputs (fires when the gate holds)
   h2 NAME: (the same, over h1 units)                         a unit over the h1 units; the actions name h2 units
   out TOKEN: 4*u + 2*v                       raise the logit of TOKEN (one token, one out line each) by K times the h2 units that fire (each 0 to 1)
-  move X -> Y: u                             where u fires (u from 0 to 1), Y takes the logit of X plus K and X that of Y minus K:
+  move X -> Y: u                             (X, Y TOKENs) where u fires (u from 0 to 1), Y takes the logit of X plus K and X that of Y minus K:
                                              d = max(0, z_X − z_Y + K), z_Y += u·d, z_X −= u·d (so Y comes first only where X came
                                              first, or within K; where Y is already K above X, nothing moves); a token in one move only
   ban TOKEN ...: u                           the logits of the tokens (one token each) set to −inf where u fires
@@ -201,7 +201,7 @@ def gate(body):
 
 
 def words(rest):
-    """The tokens of an out or ban head: words, or JSON strings ("##", "\\n", " the")."""
+    """The tokens of an out, move or ban head: words, or JSON strings ("##", "\\n", " the")."""
     return [json.loads(w) if w.startswith('"') else w for w in re.findall(r'"(?:[^"\\]|\\.)*"|\S+', rest)]
 
 
@@ -279,10 +279,10 @@ def compile_rules(text, units=UNITS):
     moves = []
     for kind, rest, body in L:
         if kind == "move":
-            m = re.fullmatch(r"(\S+) -> (\S+)", rest)
-            if not m:
+            w = words(rest)
+            if len(w) != 3 or w[1] != "->":
                 raise ValueError(f"a move line is `move X -> Y: unit`: {rest}")
-            moves.append((m.group(1), m.group(2), unit(body)))
+            moves.append((w[0], w[2], unit(body)))
     moved_tokens = [t for x, y, _ in moves for t in (x, y)]
     if len(set(moved_tokens)) < len(moved_tokens):
         raise ValueError("a token in two moves")

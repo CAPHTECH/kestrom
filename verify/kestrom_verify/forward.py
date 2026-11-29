@@ -10,10 +10,7 @@ from . import report, weights
 
 def values(bits, kind):
     """The logits as float32, exactly, from their bits."""
-    import numpy as np
-    if kind == "bfloat16":
-        return (bits.astype(np.uint32) << 16).view(np.float32)
-    return bits.view({"float16": np.float16, "float32": np.float32}[kind]).astype(np.float32)
+    return weights.floats(bits, {"bfloat16": "BF16", "float16": "F16", "float32": "F32"}[kind])
 
 
 def forced(rt, original, edited, inputs, out):
@@ -66,7 +63,7 @@ def forced(rt, original, edited, inputs, out):
         if totals["sequences"] % 50 == 0:
             print(totals, flush=True)
     use_original()
-    totals["answer_max_changed_logit"] = high
+    totals["answer_max_changed_logit"] = high if rows else None  # -inf over no sequence
     report.finish(out, dict(r, inputs={Path(inputs).name: report.sha(inputs)}, forced=totals, rows=rows))
 
 
@@ -114,5 +111,5 @@ def measure(rt, original, edited, inputs, out, *greedy_files):
              inputs={Path(inputs).name: report.sha(inputs)}, measure=totals, rows=rows)
     if greedy_files:
         r["measure greedy"] = report.unchanged(greedy_files)
-        r["generations"] = {Path(f).name: report.sha(f) for f in greedy_files}
+        r["generations"] = report.hashed(greedy_files)
     report.finish(out, r)

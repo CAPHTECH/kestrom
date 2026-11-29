@@ -49,11 +49,13 @@ def capture(model, ids, part=lambda layer: layer):
     import mlx.core as mx
     mods, got = [part(m) for m in model.layers], {}
     kept = [HOOKS.get(id(m)) for m in mods]
-    for i, m in enumerate(mods):
-        install(m, lambda out, i=i: (got.__setitem__(i, out), out)[1])
-    trunk(model)(mx.array([ids]))
-    for m, fn in zip(mods, kept):
-        install(m, fn)
+    try:
+        for i, m in enumerate(mods):
+            install(m, lambda out, i=i: (got.__setitem__(i, out), out)[1])
+        trunk(model)(mx.array([ids]))
+    finally:  # a forward that fails leaves no capturing hook behind
+        for m, fn in zip(mods, kept):
+            install(m, fn)
     return [got[i] for i in range(len(mods))]
 
 

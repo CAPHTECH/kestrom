@@ -84,7 +84,8 @@ position 0 when the condition fires, and there is none otherwise.
 A loop is detected as a copy: the last 512 tokens of the thinking in which every 16-token piece already occurred earlier in the output.
 This catches loops of slightly different copies once their pieces have all been seen, which an exact-cycle detector misses. At the
 first copy, decoding goes back to its start and from there to `</think>` never completes a 16-token piece the output already holds
-(the `no_repeat_ngram_size` constraint of transformers, switched on only then). The answer after `</think>` is left free. The event is
+(the `no_repeat_ngram_size` constraint of transformers, switched on only then). The answer after `</think>` is left free, from the prompt's own
+`</think>` too, until a `<think>` opens the thinking again. The event is
 the start of the copy.
 
 An earlier version banned only the first token of each copy (as the Antislop sampler [5] does for listed strings). The model went

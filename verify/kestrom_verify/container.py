@@ -131,7 +131,7 @@ def _extract_folder_chat_templates(folder: Path) -> dict[str, dict[str, Any]]:
 
 
 def _inspect_safetensors_folder(folder: Path) -> dict[str, Any]:
-    shards = sorted(folder.glob("*.safetensors"))
+    shards = weights.shards(folder)
     anomalies: list[dict[str, Any]] = []
     dirty_files: set[str] = set()
 

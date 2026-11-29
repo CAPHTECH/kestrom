@@ -54,6 +54,7 @@ Experimental commands (research / reproduction):
   train sft-data GENERATED.jsonl OUT_DIR                fine-tuning data from the outputs (tier 3: no guarantee)
   merge A B C LAMBDA DST                                weight arithmetic, A + LAMBDA (B - C) (tier 3)
 
+A command that reads the tensors of a folder of safetensors by name stops on a name in two shards (which copy is the model's?).
 kestrom COMMAND --help prints the help of its module; every module's docstring has the details (python -m pydoc kestrom.generate, kestrom.kv, kestrom.bridge, kestrom.ifc, kestrom.rules, kestrom.steer, kestrom.loopguard,
 kestrom.rows, kestrom.trigger, kestrom.find, kestrom.mlp,
 kestrom.units, kestrom.train, kestrom.inspect, kestrom.mirror, kestrom.audit)."""
@@ -63,7 +64,7 @@ import sys
 from kestrom_verify import call
 
 # command: (the module whose docstring is its help, its function or {kind: function}); "module:function" for another module
-COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile", "chat": "chat", "from-table": "from_table", "verify-chat": "verify_chat", "check-template": "check_template", "fit-router": "kv_multihop:fit_router", "ingest": "kv_multihop:ingest", "multihop": "kv_multihop:multihop"}),
+COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile", "chat": "chat", "from-table": "from_table", "verify-chat": "verify_chat", "check-template": "check_template", "fit-router": "fit_router", "ingest": "kv_multihop:ingest", "multihop": "kv_multihop:multihop"}),
             "bridge": ("bridge", {"fit": "fit", "probe": "probe", "map": "map_steer", "rules": "map_rules", "chain": "chain", "diagnose": "diagnose", "anchors": "anchors"}),
             "ifc": ("ifc", {"control": "control", "firewall": "firewall"}),
             "rules": ("rules", {"fit": "fit", "write-mlp": "mlp:write_mlp", "run": "run", "build": "build", "weigh": "weigh"}),

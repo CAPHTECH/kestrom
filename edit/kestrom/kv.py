@@ -20,7 +20,8 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
   kestrom kv chat MODEL BANK_DIR [MAX_TOKENS] [MAX_MATCH] [TURNS.json] [OUT.jsonl] [PROBES_OR_ROUTER]
       multi-turn chat session using a compiled KV bank. Every turn evaluates the full turn history (`steps`) through the bank's
       rules so `prev` lines and registers resolve follow-ups without extra model calls. When matched keys are unchanged and the chat
-      template extends the cached tokens as a prefix, the live KV cache is reused incrementally (zero re-prefill of earlier turns); on
+      template extends the cached tokens as a prefix, the live KV cache is reused incrementally (zero re-prefill of earlier turns; a
+      turn nothing matches prefills its whole prompt on a new cache, as plain decoding does); on
       topic switches it swaps in the new cache and re-prefills the conversation; when multiple entries match (up to MAX_MATCH, 3 unless
       given), they are composed via the in-memory LRU cache. With TURNS.json (`["turn1", ...]` or `[{"user": ..., "values": ..., "data": ..., "reset": ...}]`; pass `-` or `none` when passing PROBES_OR_ROUTER interactively),
       writes one JSONL row per turn to OUT.jsonl; without TURNS.json, runs an interactive session (/reset, /status, /quit).
@@ -30,7 +31,8 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
       before deciding whether to inject a cache.
   kestrom kv fit-router MODEL DATA.json OUT.npz [LAYER] [ALPHA]
       fit a 1-forward O(K) scale-normalized dual-Ridge semantic router (`spec`, `single`, and K-class head) from example prompts
-      with optional neutral (`outside`) and multi-topic (`ambiguous`) rejections, for use with `kestrom kv chat` or `kestrom kv multihop`.
+      with optional neutral (`outside`) and multi-topic (`ambiguous`) rejections, for use with `kestrom kv chat` or `kestrom kv multihop`
+      (they and verify-chat stop on a router key the bank has not).
   kestrom kv ingest MODEL CORPUS_PATH OUT_DIR [PREV_DIR] [MODE]
       automatically extract entity/alias triggers and optional key facts from unstructured JSON/JSONL/text documents (MODE:
       `key-facts` [default], `entities`, `atomic`, or zero-LLM `fast`), emit two-tier `hop_expand` `rules.dsl` (units named by the
@@ -39,7 +41,8 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
       reuse unchanged documents when PREV_DIR is given (same MODE and, except for `fast`, the same model fingerprint), and verify
       zero matches on built-in outside prompts.
   kestrom kv multihop MODEL BANK_DIR PROMPTS.json OUT.jsonl [MAX_TOKENS] [MAX_HOPS] [MAX_ACTIVE] [ROUTER.npz] [INDEX.json] [PROBE_MODE]
-      iterative cross-document KV chaining over a compiled KV bank: unmatched prompts run unchanged through plain greedy decoding
+      iterative cross-document KV chaining over a compiled KV bank (the bank's rules read the prompt's `data` as the kv line does,
+      with each later hop's text in place of its text, or of its last step's): unmatched prompts run unchanged through plain greedy decoding
       (`events=[]`, bit-identical to MODEL); matched prompts iteratively check sufficiency (using `structured` 3-line
       `Facts -> Answer -> Status` or `fact-first` bulleted probes) and chain newly revealed entries up to MAX_HOPS before decoding
       the final answer without inserting document text into the prompt. Check batch outputs with `kestrom-verify compare events`.
@@ -70,7 +73,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from kestrom_verify import report
+import numpy as np
+from kestrom_verify import report, weights
 
 from . import rules
 
@@ -166,7 +170,7 @@ def model_fingerprint(model_dir: Path) -> dict:
     """Deterministic fingerprint of MODEL (metadata hashes + safetensors shard sizes and SHA-256 hashes)."""
     model_dir = Path(model_dir)
     meta = {name: sha256_file(p) for name in META_FILES if (p := model_dir / name).is_file()}
-    shards = sorted([p.name, p.stat().st_size, sha256_file(p)] for p in model_dir.glob("*.safetensors") if p.is_file())
+    shards = sorted([p.name, p.stat().st_size, sha256_file(p)] for p in weights.shards(model_dir))
     return {"meta": meta, "shards": shards}
 
 
@@ -718,13 +722,258 @@ def load_prompt_probes(probes_file: str) -> dict:
     return {name: (loaded[path], layer) for name, (_, path, layer) in R["declared"].items()}
 
 
+ROUTER_FORMAT = "kestrom-kv-router-v1"
+
+
+# ---------------------------------------------------------------------------
+# 1-Forward O(K) Dual-Ridge Semantic Router
+# ---------------------------------------------------------------------------
+
+def prompt_mean_h(model, ids: list[int], layer: int) -> np.ndarray:
+    """Extract mean hidden state across all prompt tokens at `layer` in one forward pass."""
+    import mlx.core as mx
+    from . import steer
+
+    out = steer.capture(model, ids)[int(layer)]
+    h = mx.mean(out[0, :len(ids)].astype(mx.float32), axis=0)
+    mx.eval(h)
+    return np.array(h, dtype=np.float32)
+
+
+def fit_ridge_dual(H: np.ndarray, Y: np.ndarray, alpha: float = 0.1) -> tuple[np.ndarray, np.ndarray]:
+    """Scale-normalized dual-form ridge regression returning `(W: (d, C), b: (C,))`."""
+    H = np.asarray(H, dtype=np.float64)
+    Y = np.asarray(Y, dtype=np.float64)
+    if H.ndim != 2 or H.shape[0] < 2:
+        raise SystemExit("fit_ridge_dual requires at least 2 feature vectors")
+    mu = H.mean(axis=0)
+    y_mean = Y.mean(axis=0)
+    Hc = H - mu
+    Yc = Y - y_mean
+    lam = max(1e-8, float(alpha) * float(np.mean(np.sum(Hc * Hc, axis=1))))
+    A = Hc @ Hc.T + lam * np.eye(H.shape[0], dtype=np.float64)
+    W = Hc.T @ np.linalg.solve(A, Yc)
+    b = y_mean - mu @ W
+    return W, b
+
+
+def _apply_wrapper(wrap: str, text: str) -> str:
+    if "{}" in wrap:
+        return wrap.replace("{}", text)
+    if "{text}" in wrap:
+        return wrap.replace("{text}", text)
+    return wrap.format(text)
+
+
+def _prompt_item_ids(tok, item, enable_thinking: bool = False) -> list[int]:
+    if isinstance(item, dict) and isinstance(item.get("ids"), list):
+        return [int(t) for t in item["ids"]]
+    txt = item if isinstance(item, str) else item.get("prompt", item.get("text", item.get("user")))
+    if not isinstance(txt, str) or not txt.strip():
+        raise SystemExit(f"router prompt entry must be a non-empty string or object with prompt/text/ids: {item!r}")
+    return _chat_messages_ids(tok, [{"role": "user", "content": txt}], enable_thinking=enable_thinking)
+
+
+def fit_router_data(
+    model,
+    tok,
+    data: dict,
+    layer="auto",
+    alpha: float = 0.1,
+    fingerprint: dict | None = None,
+    h_fn=None,
+) -> dict:
+    """Fit a 1-forward O(K) dual-Ridge semantic router from loaded `data` using `model` (or `h_fn` in tests)."""
+    classes = data.get("classes")
+    if not isinstance(classes, dict) or len(classes) < 2:
+        raise SystemExit("DATA.json must contain a 'classes' mapping with at least 2 keys")
+    keys = sorted(str(k) for k in classes)
+    wrappers = data.get("wrappers")
+    if wrappers is not None and (not isinstance(wrappers, list) or not all(isinstance(w, str) for w in wrappers)):
+        raise SystemExit("DATA.json 'wrappers' must be a list of template strings")
+
+    layer_str = str(layer).strip().lower()
+    if layer_str == "auto":
+        n_layers = len(getattr(model, "layers", []))
+        if n_layers < 1:
+            raise SystemExit("cannot auto-select layer without model.layers")
+        layer_idx = min(max(0, round(0.62 * n_layers)), n_layers - 1)
+    else:
+        layer_idx = int(layer)
+        n_layers = len(getattr(model, "layers", []))
+        if n_layers > 0 and not (0 <= layer_idx < n_layers):
+            raise SystemExit(f"LAYER {layer_idx} out of bounds for model with {n_layers} layers")
+
+    extract_h = h_fn if h_fn is not None else (lambda ids: prompt_mean_h(model, ids, layer_idx))
+    h_cache = {}
+
+    def get_h(item):
+        ids = _prompt_item_ids(tok, item)
+        key = tuple(ids)
+        if key not in h_cache:
+            h_cache[key] = np.asarray(extract_h(ids), dtype=np.float32)
+        return h_cache[key]
+
+    base_rows = []
+    aug_rows = []
+    for c_idx, k in enumerate(keys):
+        items = classes[k]
+        if not isinstance(items, list) or not items:
+            raise SystemExit(f"DATA.json class {k!r} must be a non-empty list")
+        for it in items:
+            base_rows.append((c_idx, get_h(it)))
+            if wrappers and isinstance(it, str):
+                for w in wrappers:
+                    aug_rows.append((c_idx, get_h(_apply_wrapper(w, it))))
+            else:
+                aug_rows.append((c_idx, get_h(it)))
+
+    H_role = np.stack([h for _, h in aug_rows])
+    Y_role = np.zeros((len(aug_rows), len(keys)), dtype=np.float64)
+    for row_i, (c_idx, _) in enumerate(aug_rows):
+        Y_role[row_i, c_idx] = 1.0
+    role_W, role_b = fit_ridge_dual(H_role, Y_role, alpha=float(alpha))
+
+    H_fire = np.stack([h for _, h in base_rows])
+    neutral_items = data.get("neutral") or data.get("outside") or []
+    ambig_items = data.get("ambiguous") or []
+
+    def gate(items):  # a line positive on the routed prompts and negative on items (zero when there are none)
+        if not items:
+            return np.zeros((H_role.shape[1], 1), dtype=np.float64), np.zeros((1,), dtype=np.float64)
+        H_neg = np.stack([get_h(it) for it in items])
+        Y = np.concatenate([np.ones((len(H_fire), 1), dtype=np.float64), -np.ones((len(H_neg), 1), dtype=np.float64)], axis=0)
+        return fit_ridge_dual(np.concatenate([H_fire, H_neg], axis=0), Y, alpha=float(alpha))
+
+    has_spec, has_single = bool(neutral_items), bool(ambig_items)
+    spec_W, spec_b = gate(neutral_items)
+    single_W, single_b = gate(ambig_items)
+
+    return {
+        "format": ROUTER_FORMAT,
+        "layer": int(layer_idx),
+        "alpha": float(alpha),
+        "keys": keys,
+        "role_W": role_W,
+        "role_b": role_b,
+        "has_spec": has_spec,
+        "spec_W": spec_W,
+        "spec_b": spec_b,
+        "has_single": has_single,
+        "single_W": single_W,
+        "single_b": single_b,
+        "fingerprint": fingerprint or {},
+        "unique_forwards": len(h_cache),
+    }
+
+
+def save_router(out_npz: str | Path, router: dict):
+    out_p = Path(out_npz)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        str(out_p),
+        format=np.array(ROUTER_FORMAT),
+        layer=np.int64(router["layer"]),
+        alpha=np.float64(router["alpha"]),
+        keys=np.array(router["keys"], dtype=str),
+        role_W=router["role_W"],
+        role_b=router["role_b"],
+        has_spec=np.int64(1 if router["has_spec"] else 0),
+        spec_W=router["spec_W"],
+        spec_b=router["spec_b"],
+        has_single=np.int64(1 if router["has_single"] else 0),
+        single_W=router["single_W"],
+        single_b=router["single_b"],
+        fingerprint_json=np.array(json.dumps(router.get("fingerprint") or {}, sort_keys=True)),
+    )
+
+
+def load_router(path: str | Path, model_dir: str | Path | None = None) -> dict:
+    """Load a compiled `.npz` Ridge router and optionally verify its model fingerprint."""
+    z = np.load(str(path), allow_pickle=False)
+    fmt = str(z["format"].item()) if "format" in z else None
+    if fmt != ROUTER_FORMAT:
+        raise SystemExit(f"{path}: unsupported router format {fmt!r}")
+    fp = json.loads(str(z["fingerprint_json"].item())) if "fingerprint_json" in z else {}
+    if model_dir is not None and fp:
+        if fp != model_fingerprint(Path(model_dir)):
+            raise SystemExit(f"{path} was fitted for another model than {model_dir} (the model fingerprint differs)")
+    return {
+        "format": fmt,
+        "layer": int(z["layer"].item()),
+        "alpha": float(z["alpha"].item()),
+        "keys": [str(k) for k in z["keys"].tolist()],
+        "role_W": np.asarray(z["role_W"], dtype=np.float64),
+        "role_b": np.asarray(z["role_b"], dtype=np.float64),
+        "has_spec": bool(int(z["has_spec"].item())),
+        "spec_W": np.asarray(z["spec_W"], dtype=np.float64),
+        "spec_b": np.asarray(z["spec_b"], dtype=np.float64),
+        "has_single": bool(int(z["has_single"].item())),
+        "single_W": np.asarray(z["single_W"], dtype=np.float64),
+        "single_b": np.asarray(z["single_b"], dtype=np.float64),
+        "fingerprint": fp,
+    }
+
+
+def router_entries(router: dict | None, bank: dict) -> dict:
+    """The bank's entries by key; stops on a key of the router (if any) the bank has not (a router fitted on another bank)."""
+    entries = {e["key"]: e for e in bank["entries"]}
+    other = sorted(set(router["keys"]) - set(entries)) if router is not None else []
+    if other:
+        raise SystemExit(f"router keys not in the bank: {other[:6]}")
+    return entries
+
+
+def route_prompt(model, ids: list[int], router: dict, h_fn=None) -> tuple[str | None, dict]:
+    """Route `ids` using 1 forward pass and O(K) linear projections."""
+    h = np.asarray(
+        h_fn(ids) if h_fn is not None else prompt_mean_h(model, ids, router["layer"]),
+        dtype=np.float64,
+    )
+    def gate(name):  # (its score, whether it lets the prompt through: a gate the router has not always does)
+        s = float((h @ router[f"{name}_W"])[0] + router[f"{name}_b"][0]) if router[f"has_{name}"] else None
+        return s, s is None or s > 0.0
+
+    s_spec, spec_ok = gate("spec")
+    s_single, single_ok = gate("single")
+
+    role_scores = h @ router["role_W"] + router["role_b"]
+    winner_idx = int(np.argmax(role_scores))
+    routed_key = router["keys"][winner_idx] if (spec_ok and single_ok) else None
+    diag = {
+        "spec": round(s_spec, 4) if s_spec is not None else None,
+        "spec_fired": spec_ok,
+        "single": round(s_single, 4) if s_single is not None else None,
+        "single_fired": single_ok,
+        "winner": router["keys"][winner_idx],
+        "routed": routed_key,
+    }
+    return routed_key, diag
+
+
+def fit_router(model_dir, data_file, out_npz, layer="auto", alpha=0.1):
+    """CLI handler (`kestrom kv fit-router`): fit a 1-forward O(K) dual-Ridge semantic router."""
+    data = report.read(data_file)
+    if not isinstance(data, dict):
+        raise SystemExit(f"{data_file}: DATA.json must be a JSON object")
+    fp = model_fingerprint(Path(model_dir))
+    from mlx_lm import load
+
+    model, tok = load(str(model_dir))
+    router = fit_router_data(model, tok, data, layer=layer, alpha=float(alpha), fingerprint=fp)
+    save_router(out_npz, router)
+    print(
+        f"router classes={len(router['keys'])} layer={router['layer']} "
+        f"unique_forwards={router['unique_forwards']} out={out_npz}",
+        flush=True,
+    )
+
+
 def _load_probes_or_router(probes_file: str | None, model_dir=None):
     if probes_file is None:
         return None, None
     if str(probes_file).lower().endswith(".npz"):
-        from . import kv_multihop
-
-        return None, kv_multihop.load_router(probes_file, model_dir)
+        return None, load_router(probes_file, model_dir)
     return load_prompt_probes(probes_file), None
 
 
@@ -750,7 +999,7 @@ class KVSession:
         self.model = model
         self.tok = tok
         self.bank = bank
-        self.entry_by_key = {e["key"]: e for e in self.bank["entries"]}
+        self.entry_by_key = router_entries(ridge_router, self.bank)
         self.max_tokens = int(max_tokens)
         self.max_match = int(max_match)
         self.compose_cache = compose_cache if compose_cache is not None else ComposeCache()
@@ -773,8 +1022,7 @@ class KVSession:
         if route_fn is not None:
             self._route = route_fn
         elif self.ridge_router is not None:
-            from . import kv_multihop
-            self._route = lambda ids: kv_multihop.route_prompt(self.model, ids, self.ridge_router)
+            self._route = lambda ids: route_prompt(self.model, ids, self.ridge_router)
         else:
             self._route = None
         self.messages: list[dict] = []
@@ -804,7 +1052,7 @@ class KVSession:
             turn_ids = _chat_messages_ids(self.tok, [{"role": "user", "content": user_text}], enable_thinking=self.enable_thinking)
             routed_key, route_diag = self._route(turn_ids)
             self.steps.append(step)
-            if routed_key is not None and routed_key in self.entry_by_key:
+            if routed_key is not None:
                 hits = [self.entry_by_key[routed_key]]
             else:
                 hits = []
@@ -825,6 +1073,7 @@ class KVSession:
 
         if (
             self.live_cache is not None
+            and target_keys is not None
             and target_keys == self.active_keys
             and self.cached_ids
             and len(full_ids) > len(self.cached_ids)
@@ -845,10 +1094,7 @@ class KVSession:
         else:
             prompt_cache = self._make_cache(self.model)
             feed_ids = full_ids
-            if self.cached_ids and self.active_keys is None:
-                cache_action = "rebuild"
-            else:
-                cache_action = "plain" if self.active_keys is None else "switch"
+            cache_action = "plain" if self.active_keys is None else "switch"
 
         toks, finish, held = self._decode(feed_ids, prompt_cache)
         self.live_cache = prompt_cache

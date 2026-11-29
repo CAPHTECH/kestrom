@@ -21,6 +21,14 @@ def test_mirror_stops_on_a_tensor_in_two_shards(tmp_path):
         km.mirror(m, tmp_path / "mirror.json", mode="nf4", runtime="torch")
 
 
+def test_mirror_stops_on_a_runtime_not_the_modes():
+    from kestrom import mirror as km
+    with pytest.raises(SystemExit, match="affine mode runs on mlx only, not 'torch'"):  # torch has no MLX affine quantizer
+        km._resolve_quantizer_args(None, None, "affine", "torch")
+    with pytest.raises(SystemExit, match="nf4 mode runs on torch only, not 'mlx'"):  # MLX has no nf4
+        km._resolve_quantizer_args(None, None, "nf4", "mlx")
+
+
 def test_shape_flags_a_tensor_above_the_declared_rank(tmp_path):
     rng = np.random.default_rng(0)
     w = {k: rng.standard_normal((64, 48)).astype(np.float32) for k in ("a", "b", "c", "lm_head.weight")}
@@ -36,6 +44,16 @@ def test_shape_flags_a_tensor_above_the_declared_rank(tmp_path):
     assert r["tensors"] == 3 and r["modal_rank"] == 4 and not r["requantized"] and r["flagged"] == ["c"]
     assert r["singular"]["c"]["r"] == 5
     assert r["small"] == ["d"] and "d" not in r["singular"]
+
+
+def test_shape_lists_the_tensors_it_does_not_compare(tmp_path):
+    rng = np.random.default_rng(0)
+    w = {k: rng.standard_normal((64, 48)).astype(np.float32) for k in ("a", "b", "c")}
+    m = {"a": (w["a"].view(np.uint32) >> 16).astype(np.uint16), "b": np.vstack([w["b"], w["b"][:2]]), "c": w["c"],
+         "lm_head.weight": w["c"] + 1}  # a cast to BF16, rows added, unchanged, and a tensor the original has not
+    ki.shape(str(folder(tmp_path / "b", w)), str(folder(tmp_path / "e", m)), "4", tmp_path / "s.json")
+    r = json.loads((tmp_path / "s.json").read_text())
+    assert r["tensors"] == 0 and r["not_compared"] == ["a", "b", "lm_head.weight"]  # before: none of them, and no sign of it
 
 
 def test_shape_does_not_apply_when_every_change_is_spread():
@@ -75,6 +93,10 @@ def test_gguf_layout_round_trips_with_grouped_value_heads():
             np.testing.assert_array_equal(back, x)
     z = np.arange(8, dtype=np.float32)[:, None]
     assert ki.to_gguf(p + "in_proj_z.weight", z, h)[:, 0].tolist() == [0, 1, 4, 5, 2, 3, 6, 7]
+    h6 = dict(h, linear_num_value_heads=6)  # 2 by 3 heads: an order that is not its own inverse, so a swapped inverse shows
+    z6 = np.arange(12, dtype=np.float32)[:, None]
+    assert ki.to_gguf(p + "in_proj_z.weight", z6, h6)[:, 0].tolist() == [0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11]
+    np.testing.assert_array_equal(ki.to_gguf(p + "in_proj_z.weight", ki.to_gguf(p + "in_proj_z.weight", z6, h6), h6, inverse=True), z6)
     assert ki.to_gguf(p + "norm.weight", np.zeros(2), h).tolist() == [0, 0]
     assert ki.to_gguf("model.language_model.layers.0.input_layernorm.weight", np.zeros(4), h).tolist() == [1, 1, 1, 1]
 

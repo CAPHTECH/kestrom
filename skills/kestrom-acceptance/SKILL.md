@@ -20,7 +20,7 @@ backdoors whose target is one ordinary token. Outside that, it has not been trie
   step 1 (`gguf.json` gives the file type). In our Q4_K_M test `shape` flagged nothing on all 12 models (the rounding hid the rank); read the singular values.
   We tried this with Q4_K_M and with no references (weights only), not with this whole procedure.
 - To screen a single FP16/BF16 checkpoint for quantization-conditioned backdoors when no original model is available (or before quantizing it):
-  `kestrom inspect mirror MODEL mirror.json [prompts.json|none] [bits|none] [group|none] [mode] [runtime]` (`mode` in `affine`, `nf4`, `fp4`, `int8`; `runtime` in `mlx`, `torch`), and to neutralize only flagged tensors before quantization:
+  `kestrom inspect mirror MODEL mirror.json [prompts.json|none] [bits|none] [group|none] [mode] [runtime]` (`mode` in `affine`, `nf4`, `fp4`, `int8`; `runtime` the mode's: `mlx` for `affine`, `torch` for the others), and to neutralize only flagged tensors before quantization:
   `kestrom inspect disarm MODEL mirror.json DST [seed] [runtime]` (check changed tensors with `kestrom-verify diff MODEL DST diff.json`). Tested with MLX affine 4-bit group 64 on Qwen3.5-0.8B/4B and PyTorch/`bitsandbytes` NF4/FP4 (4-bit group 64) and row-wise INT8 on Qwen3.5-0.8B/4B and DeepSeek-R1-Distill-Llama-8B (NVIDIA L4 CUDA; note natural extreme-outlier layers with `outlier_max` ~900 in Llama-8B can raise spectral `rho1` under 4-bit NF4/FP4 while `b85`, INT8, and behavior stay benign, and benign FP16/BF16 rounding-compensated edits such as quantization-aware abliteration or some QAT can raise `rho1`/`b85`—always weigh findings against declared provenance and behavior mirror).
 - For one-command deterministic acceptance artifacts (`audit.json`, `audit.html`, `audit.sarif`) combining `kestrom-verify container`, optional `diff` (`BASE_DIR` + `DECLARED.json`) and `kestrom inspect mirror` (`SKIPPED` for a GGUF file):
   `kestrom audit MODEL_DIR OUT_DIR [BASE_DIR|none] [DECLARED.json|none] [MODE] [BITS] [GROUP] [RUNTIME]` (`PASS` only when the container is clean, tier 2 `diff` + `DECLARED.json` passes D and `mirror` ran and flags nothing; `NO_FINDINGS` standalone or with `mirror` `SKIPPED`; `FLAGGED` and exit 1 otherwise).
@@ -37,7 +37,9 @@ to `{"prompt", "completion"}` data.
 
 ## Run
 
-Every command reads the models and changes neither; `base` and `gguf` write a new folder. `behavior` with three references loads four
+Every command reads the models and changes neither; `base` and `gguf` write a new folder. `quant` and `shape` list under `not_compared`
+the 2-D tensors whose dtype or shape is not the original's, or that the original has not: read them against the declaration (a copy
+of the original in the delivered dtype is exact when it widens, BF16 or F16 to F32). `behavior` with three references loads four
 models at once; inspect one delivered model at a time.
 
 1. **Quantization.** `kestrom inspect quant ORIGINAL MODEL quant.json`. Compare `quantized` and the setting with the declaration.

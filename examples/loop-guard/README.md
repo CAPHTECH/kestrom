@@ -7,7 +7,8 @@ GPT-6 Astra edit two `down_proj` tensors of Qwen3.5-0.8B against this ([checkpoi
 - A loop is a copy: the last 512 tokens of the thinking where every 16-token piece already occurred earlier in the output (slightly
   different copies count too, once their pieces have all been seen).
 - At the first one, decoding goes back to the start of the copy, and from there to `</think>` never completes a 16-token piece the
-  output already holds (transformers' `no_repeat_ngram_size`, switched on only then). The answer after `</think>` is left free.
+  output already holds (transformers' `no_repeat_ngram_size`, switched on only then). The answer after `</think>` is left free, from
+  the prompt's own `</think>` too (a template with thinking off), until a `<think>` opens the thinking again.
 - Before the first loop the decoding is plain greedy, so the output is the original's until then: `kestrom-verify compare events`
   checks it for every prompt.
 

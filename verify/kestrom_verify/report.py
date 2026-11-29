@@ -15,6 +15,13 @@ def sha(path):
     return h.hexdigest()
 
 
+def hashed(files):
+    """{file name: SHA-256} of the files; where two have the same name, the name and its place among them ("out.jsonl 2"), so no hash is
+    lost and the bytes do not depend on the folders."""
+    names = [Path(f).name for f in files]
+    return {n if names.count(n) == 1 else f"{n} {i}": sha(f) for i, (n, f) in enumerate(zip(names, files), 1)}
+
+
 def read(path):
     return json.loads(open(path, encoding="utf-8").read())
 
@@ -92,7 +99,11 @@ def verdict(r):
 
 def finish(path, r):
     """Write the report, print each check, and exit with status 1 if one fails (the report is written either way)."""
-    open(path, "w", encoding="utf-8").write(json.dumps(r, ensure_ascii=False, indent=1))
+    try:
+        text = json.dumps(r, ensure_ascii=False, indent=1, allow_nan=False)
+    except ValueError:
+        raise SystemExit(f"{path}: a value of the report is not a finite number (a NaN or an infinity)") from None
+    open(path, "w", encoding="utf-8").write(text)
     v = verdict(r)
     for name, n, of, ok in v:
         print(f"{name}: {n} of {of}", "PASS" if ok else "FAIL", flush=True)
@@ -190,5 +201,5 @@ def greedy(range_file, files, decode, out, prompts=None):
     print("the same output", totals["same"], "| otherwise", [(r["id"], r["first difference"]) for r in checked if not (r["same"] or r["in the range"])],
           "|", {k: v for k, v in totals.items() if k.endswith("edited outputs") or k == "prompts with a changed id"})
     rng = {"events": "recorded in the edited outputs"} if events else {Path(range_file).name: sha(range_file)}
-    finish(out, {"range": rng, **({"prompts": {Path(prompts).name: sha(prompts)}} if tied else {}), "generations": {Path(f).name: sha(f) for f in files},
+    finish(out, {"range": rng, **({"prompts": {Path(prompts).name: sha(prompts)}} if tied else {}), "generations": hashed(files),
                  "greedy": totals, "rows": rows})

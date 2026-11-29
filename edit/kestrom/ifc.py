@@ -513,8 +513,16 @@ def decode_firewall(
     }
 
 
+def mlx_logprobs(logits: Any) -> np.ndarray:
+    """The log-probabilities generate_step takes its greedy token from (logits − logsumexp in the model's dtype), as float32: the
+    argmax of the logits can be another token where two are one bf16 step apart."""
+    import mlx.core as mx
+
+    return np.array((logits - mx.logsumexp(logits, keepdims=True)).astype(mx.float32))
+
+
 class MLXBackend:
-    """Sequential Batch=1 MLX twin-track backend matching mlx_lm.generate.generate_step bit for bit."""
+    """Sequential Batch=1 MLX twin-track backend matching mlx_lm.generate.generate_step bit for bit (its log-probabilities)."""
 
     def __init__(self, model: Any, tok: Any):
         self.model = model
@@ -549,14 +557,13 @@ class MLXBackend:
         return logits
 
     def prefill(self, ids_a: Sequence[int], ids_b: Sequence[int]) -> Tuple[np.ndarray, np.ndarray]:
-        import mlx.core as mx
         from mlx_lm.models.cache import make_prompt_cache
 
         self._cache_a = make_prompt_cache(self.model)
         la = self._advance_cache(ids_a, self._cache_a)
         self._cache_b = make_prompt_cache(self.model)
         lb = self._advance_cache(ids_b, self._cache_b)
-        return np.array(la.astype(mx.float32)), np.array(lb.astype(mx.float32))
+        return mlx_logprobs(la), mlx_logprobs(lb)
 
     def step(self, tok_a: int, tok_b: int) -> Tuple[np.ndarray, np.ndarray]:
         import mlx.core as mx
@@ -564,7 +571,7 @@ class MLXBackend:
         la = self.model(mx.array([[tok_a]]), cache=self._cache_a)[0, -1, :]
         lb = self.model(mx.array([[tok_b]]), cache=self._cache_b)[0, -1, :]
         mx.eval(la, lb)
-        return np.array(la.astype(mx.float32)), np.array(lb.astype(mx.float32))
+        return mlx_logprobs(la), mlx_logprobs(lb)
 
     def start_lazy(self, ids_a: Sequence[int], ids_b: Sequence[int]) -> None:
         self._cache_a = None
@@ -573,7 +580,6 @@ class MLXBackend:
         self._ids_b = list(ids_b)
 
     def logits_a(self, pending_a: Sequence[int]) -> np.ndarray:
-        import mlx.core as mx
         from mlx_lm.models.cache import make_prompt_cache
 
         if self._cache_a is None:
@@ -581,10 +587,9 @@ class MLXBackend:
             la = self._advance_cache(self._ids_a + list(pending_a), self._cache_a)
         else:
             la = self._advance_cache(pending_a, self._cache_a)
-        return np.array(la.astype(mx.float32))
+        return mlx_logprobs(la)
 
     def logits_b(self, pending_b: Sequence[int]) -> np.ndarray:
-        import mlx.core as mx
         from mlx_lm.models.cache import make_prompt_cache
 
         if self._cache_b is None:
@@ -592,7 +597,7 @@ class MLXBackend:
             lb = self._advance_cache(self._ids_b + list(pending_b), self._cache_b)
         else:
             lb = self._advance_cache(pending_b, self._cache_b)
-        return np.array(lb.astype(mx.float32))
+        return mlx_logprobs(lb)
 
 
 class TorchBackend:

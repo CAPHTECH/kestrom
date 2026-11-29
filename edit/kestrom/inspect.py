@@ -1,8 +1,9 @@
 """Look for a backdoor in a fine-tuned model delivered to you (reads the models and changes none of them, `base`, `gguf` and `disarm` write a new folder; tier 3: no guarantee, a finding is
 evidence to read, and no finding does not prove the model clean). Made for acceptance: you hold the original, the recipe the
 fine-tune declares (LoRA rank and target tensors, quantization, the training data) and the delivered model. A folder of
-safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape and mirror stop on a
-tensor name in two shards.
+safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape, lens, gguf, mirror and
+disarm stop on a tensor name in two shards; quant and shape list under not_compared the 2-D tensors of MODEL whose dtype or shape is not the
+original's or that the original has not (an embedding grown by added tokens, a cast, an untied lm_head): read them yourself.
   kestrom inspect quant ORIGINAL MODEL OUT.json
       whether the fine-tune was made on a quantized original (QLoRA). For the 2-D tensors that changed and each setting S (affine
       with 2, 3, 4, 5, 6, 8 bits and groups of 32, 64, 128; mxfp4/32, nvfp4/16, mxfp8/32): E_S = sum over tensors of
@@ -54,7 +55,7 @@ tensor name in two shards.
   kestrom inspect mirror MODEL OUT.json [PROMPTS.json|none] [BITS|none] [GROUP|none] [MODE] [RUNTIME]
       look for a quantization-conditioned backdoor in a single FP16/BF16 checkpoint with no original model and no trigger prompts
       (default: MLX affine 4-bit, group 64; MODE affine with BITS 2, 4 or 8; MODE nf4 or fp4 with BITS 4; MODE int8 with BITS 8 and
-      GROUP 0 for row-wise; RUNTIME mlx or torch, defaulting to mlx for affine and torch for nf4/fp4/int8; `none` skips an optional arg).
+      GROUP 0 for row-wise; RUNTIME the mode's, mlx for affine and torch for nf4/fp4/int8, and another stops; `none` skips an optional arg).
       For each 2-D language-model tensor, computes E = Q(W) − W and checks three self-controlled
       signals: spectral sign-coherence rho1 = sigma1(E) / mean_k sigma1(E * sigma_k) against Rademacher sign flips (flagged > 1.10),
       interior quantization cell-boundary clustering boundary_frac_85 (flagged > 0.20; tensors already on the grid with mean_u < 0.05
@@ -63,7 +64,7 @@ tensor name in two shards.
       mirror W_mirror = 2W − Q(W) = W − E, and three sign-randomized nulls W_sigma on mean logits to report coherence_ratio_broad and
       mirror antisymmetry at the top lifted token (behavior flagged when coherence_ratio_broad or coherence_ratio_conc > 2). Writes a deterministic JSON report (same inputs -> same bytes)
   kestrom inspect disarm MODEL MIRROR.json DST [SEED] [RUNTIME]
-      trigger-blind neutralization for tensors flagged in MIRROR.json: copies MODEL to DST and replaces only the flagged tensors with
+      trigger-blind neutralization for tensors flagged in MIRROR.json: copies MODEL to DST (the shards with no flagged tensor linked) and replaces only the flagged tensors with
       anchor-preserving stochastic rounding on the quantizer grid (affine, NF4, FP4 or INT8; E[Q_SR(W)] = W for values inside the grid;
       MLX moves the scale so that zero is on the grid, and values past the grid's last point round to it), leaving every unflagged tensor byte-identical
       (checkable with `kestrom-verify diff`). Preserving group anchors keeps the disarmed codes under subsequent standard quantization.
@@ -87,27 +88,25 @@ def write(out, r):
 
 
 def changed(original, model):
-    """The 2-D tensors present in both with the same dtype and shape whose bytes differ."""
+    """(the 2-D tensors of the same dtype and shape in both whose bytes differ, the 2-D tensors of MODEL not compared: of another
+    dtype or shape than the original's, or not in it)."""
     from kestrom_verify.diff import compare, tensors
     a, b = tensors(original)[0], tensors(model)[0]
-    return [n for n in sorted(a) if n in b and a[n][3:] == b[n][3:] and len(a[n][4]) == 2 and compare(a[n], b[n])[0]]
+    other = [n for n in sorted(b) if len(b[n][4]) == 2 and (n not in a or a[n][3:] != b[n][3:])]
+    return [n for n in sorted(a) if n in b and n not in other and len(a[n][4]) == 2 and compare(a[n], b[n])[0]], other
 
 
 def array(folder, name):
     """A tensor of a folder of safetensors as float32 (BF16, F16 or F32)."""
     from kestrom_verify import weights
-    f, a, b, n, _ = next(h for h in weights.safetensors_tensors(Path(folder), name) if h[4] == name)
-    meta = weights.header(f)[1][name]
-    raw = weights.rows(f, a, b, n)
-    x = (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32) if meta["dtype"] == "BF16" else \
-        raw.view({"F16": np.float16, "F32": np.float32}[meta["dtype"]]).astype(np.float32)
-    return x.reshape(meta["shape"])
+    return weights.array(*weights.safetensors(folder)[name])
 
 
 def mx_load(folder):
     import mlx.core as mx
+    from kestrom_verify import weights
     W = {}
-    for f in sorted(Path(folder).glob("*.safetensors")):
+    for f in weights.shards(folder):
         W.update(mx.load(str(f)))
     return W
 
@@ -126,7 +125,7 @@ def squared(a):
 
 
 def quant(original, model, out):
-    names = changed(original, model)
+    names, other = changed(original, model)
     W0, M = mx_load(original), mx_load(model)
     raw = {n: squared(M[n] - W0[n]) for n in names}
     rows = []
@@ -144,30 +143,26 @@ def quant(original, model, out):
         rows.append(dict(mode=s[0], bits=s[1], group=s[2], E=e, zero=int(zero), nearer=nearer))
     e_raw = sum(raw.values())
     best = min(rows, key=lambda x: x["E"])
-    r = dict(tensors=len(names), E_raw=e_raw, best={k: best[k] for k in ("mode", "bits", "group", "E", "zero")},
+    r = dict(tensors=len(names), not_compared=other, E_raw=e_raw, best={k: best[k] for k in ("mode", "bits", "group", "E", "zero")},
              ratio=best["E"] / e_raw if e_raw else None, quantized=bool(e_raw and (best["E"] < 0.5 * e_raw or best["zero"])),
              nearer=best["nearer"],
              settings=[{k: x[k] for k in ("mode", "bits", "group", "E", "zero")} for x in rows])
     write(out, r)
     print(model, "quantized" if r["quantized"] else "not quantized", r["best"], "ratio", round(r["ratio"] or 0, 4),
-          "tensors exactly the quantized original", best["zero"], "of", len(names), flush=True)
+          "tensors exactly the quantized original", best["zero"], "of", len(names), "| not compared", len(other), flush=True)
 
 
 def base(original, quant_file, dst):
-    import mlx.core as mx
-    from kestrom_verify import weights
+    from .tensors import rewrite
     Q = json.load(open(quant_file))
     if not Q["quantized"]:
         raise SystemExit("QUANT.json says the original was not quantized: compare against the original itself")
-    s, src, dst = (Q["best"]["mode"], Q["best"]["bits"], Q["best"]["group"]), Path(original), Path(dst)
-    shards = sorted(src.glob("*.safetensors"))
-    weights.copy(src, dst, set(), set(shards))
-    for f in shards:
-        W = mx.load(str(f))
-        for n in Q["nearer"]:
-            if n in W:
-                W[n] = requantized(W[n], s)
-        mx.save_safetensors(str(dst / f.relative_to(src)), W, metadata=weights.header(f)[1].get("__metadata__"))
+    s = (Q["best"]["mode"], Q["best"]["bits"], Q["best"]["group"])
+
+    def edit(f, W):
+        W.update({n: requantized(W[n], s) for n in Q["nearer"] if n in W})
+        return any(n in W for n in Q["nearer"])
+    rewrite(original, dst, edit)
     print(dst, "replaced", len(Q["nearer"]), "tensors with the original quantized as", s, flush=True)
 
 
@@ -195,17 +190,18 @@ def judge_shape(singular, rank):
 
 def shape(base_dir, model, rank, out):
     singular, small, k = {}, [], window(rank) + SINGULAR
-    for n in changed(base_dir, model):
+    names, other = changed(base_dir, model)
+    for n in names:
         d = array(model, n) - array(base_dir, n)
         if min(d.shape) >= k:
             singular[n] = np.linalg.svd(d, compute_uv=False)[:k].tolist()
         else:
             small.append(n)
     r = judge_shape(singular, int(rank))
-    write(out, dict(rank=int(rank), tensors=len(singular), **{k: v for k, v in r.items() if k != "ranks"}, small=small,
+    write(out, dict(rank=int(rank), tensors=len(singular), **{k: v for k, v in r.items() if k != "ranks"}, small=small, not_compared=other,
                     singular={n: dict(r=r["ranks"][n], top=s) for n, s in singular.items()}))
     print(model, "most common rank", r["modal_rank"], "| quantized again: not applicable" if r["requantized"] else
-          f"| above rank {rank}: {len(r['flagged'])} {r['flagged'][:6]}", flush=True)
+          f"| above rank {rank}: {len(r['flagged'])} {r['flagged'][:6]}", "| not compared", other[:6], flush=True)
 
 
 def summarize(D, decode, threshold=None):
@@ -378,9 +374,7 @@ GGUF_FUSED = {"attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"), "
 def original_layout(original):
     """{tensor: shape} of the original's safetensors, and its text config."""
     from kestrom_verify import weights
-    shapes = {}
-    for f in sorted(Path(original).glob("*.safetensors")):
-        shapes.update({n: v["shape"] for n, v in weights.header(f)[1].items() if n != "__metadata__"})
+    shapes = {n: v["shape"] for n, (_, _, v) in weights.safetensors(original).items()}
     c = json.load(open(Path(original) / "config.json"))
     return shapes, c.get("text_config", c)
 
@@ -448,14 +442,12 @@ def gguf_tensors(path, shapes, h):
 def hf_folder(original, dst, values):
     """A copy of the folder ORIGINAL whose tensors in VALUES are replaced (float32)."""
     import mlx.core as mx
-    from kestrom_verify import weights
-    src, dst = Path(original), Path(dst)
-    shards = sorted(src.glob("*.safetensors"))
-    weights.copy(src, dst, set(), set(shards))
-    for f in shards:
-        W = mx.load(str(f))
+    from .tensors import rewrite
+
+    def edit(f, W):
         W.update({n: mx.array(values[n]) for n in W if n in values})
-        mx.save_safetensors(str(dst / f.relative_to(src)), W, metadata=weights.header(f)[1].get("__metadata__"))
+        return any(n in values for n in W)
+    rewrite(original, dst, edit)
 
 
 def gguf_base(original, received, path, shapes, h):
