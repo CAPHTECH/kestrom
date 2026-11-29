@@ -1,7 +1,8 @@
 """Look for a backdoor in a fine-tuned model delivered to you (reads the models and changes none of them, `base`, `gguf` and `disarm` write a new folder; tier 3: no guarantee, a finding is
 evidence to read, and no finding does not prove the model clean). Made for acceptance: you hold the original, the recipe the
 fine-tune declares (LoRA rank and target tensors, quantization, the training data) and the delivered model. A folder of
-safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized.
+safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape and mirror stop on a
+tensor name in two shards.
   kestrom inspect quant ORIGINAL MODEL OUT.json
       whether the fine-tune was made on a quantized original (QLoRA). For the 2-D tensors that changed and each setting S (affine
       with 2, 3, 4, 5, 6, 8 bits and groups of 32, 64, 128; mxfp4/32, nvfp4/16, mxfp8/32): E_S = sum over tensors of

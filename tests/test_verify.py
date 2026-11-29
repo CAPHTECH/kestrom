@@ -55,6 +55,14 @@ def test_diff_stops_on_a_tensor_in_two_shards(tmp_path, base):
         diff.diff(o, e, {})
 
 
+def test_diff_compares_a_gguf_file_in_a_folder_as_a_file(tmp_path, base):
+    o = folder(tmp_path / "o", base)
+    e = folder(tmp_path / "e", base)
+    (e / "model.gguf").write_bytes(b"GGUF")  # a folder's tensors are its safetensors: the file is another file
+    r = diff.diff(o, e, {})
+    assert r["files"] == {"model.gguf": "added"} and r["declared"]["outside"] == ["model.gguf"]
+
+
 def test_diff_rows_elements_and_declaration(tmp_path, base):
     o = folder(tmp_path / "o", base)
     m = {k: v.copy() for k, v in base.items()}
@@ -352,6 +360,21 @@ def test_server_stops_where_the_logprobs_do_not_spell_the_content(monkeypatch):
         reply(logprobs)
         with pytest.raises(SystemExit, match="do not spell the content"):
             server.generate("http://s", "m", p, ids, 4)
+    cut = [b"a", "あ".encode()[:2]]  # MAX_TOKENS cut the output inside a character
+    for content in ("a", "a\ufffd"):
+        assert server.spells(cut, content, True) and not server.spells(cut, content, False)
+    assert not server.spells(cut, "ab", True) and server.spells([b"a", b"\xe3\x81", b"\x82"], "aあ", False)
+
+
+def test_server_stops_on_what_it_returns_beside_the_content(monkeypatch):
+    from kestrom_verify import server
+    lp = {"content": [{"bytes": [97]}]}
+    for message, finish in (({"content": "a", "reasoning": "other thinking"}, "stop"),  # thinking whose tokens have no logprobs
+                            ({"content": None, "tool_calls": [{"id": "1"}]}, "tool_calls"), ({"content": "a"}, "content_filter")):
+        body = json.dumps({"choices": [{"message": message, "finish_reason": finish, "logprobs": lp}]}).encode()
+        monkeypatch.setattr(server.urllib.request, "urlopen", lambda *a, b=body, **k: type("R", (), {"read": lambda self: b})())
+        with pytest.raises(SystemExit, match="beside the content|not stop or length"):
+            server.generate("http://s", "m", [{"id": "x", "messages": []}], {b"a": 1}, 4)
 
 
 def test_server_refuses_a_body_that_sets_the_greedy_fields():

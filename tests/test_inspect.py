@@ -2,13 +2,23 @@
 import json
 
 import numpy as np
-from test_verify import folder
+import pytest
+from test_verify import folder, write
 
 from kestrom import inspect as ki
 
 
 def low_rank(rng, rows, cols, rank, scale=1.0):
     return scale * rng.standard_normal((rows, rank)) @ rng.standard_normal((rank, cols)) / np.sqrt(cols)
+
+
+def test_mirror_stops_on_a_tensor_in_two_shards(tmp_path):
+    from kestrom import mirror as km
+    w = np.random.default_rng(0).standard_normal((8, 64)).astype(np.float32)
+    m = folder(tmp_path / "m", {"model.layers.0.mlp.down_proj.weight": w})
+    write(m / "model-0.safetensors", {"model.layers.0.mlp.down_proj.weight": w * 2})  # only one copy's scan would be kept
+    with pytest.raises(SystemExit, match="is in model-0.safetensors and in model.safetensors"):
+        km.mirror(m, tmp_path / "mirror.json", mode="nf4", runtime="torch")
 
 
 def test_shape_flags_a_tensor_above_the_declared_rank(tmp_path):

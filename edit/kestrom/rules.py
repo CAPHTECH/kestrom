@@ -236,7 +236,7 @@ def declare(body):
 
 
 def one_line(L, kind, usage, words, name, default, least=1):
-    """The one `kind` line of L as its `words` words and a count NAME after them (default where not given; at least least), or None."""
+    """The one `kind` line of L as its `words` words and a count NAME after them (default where not given; at least `least`), or None."""
     found = [(rest, body.split()) for k, rest, body in L if k == kind]
     if len(found) > 1 or found and (found[0][0] or len(found[0][1]) not in (words, words + 1)):
         raise ValueError(f"one {kind} line at most, `{usage}`")

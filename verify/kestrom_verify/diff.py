@@ -121,7 +121,7 @@ def diff(original, edited, declared=None):
             changed[name] = {"change": "values", "dtype": a[3], "shape": a[4], "rows": a[4][0] if a[4] else 1,
                              "changed rows": rows, "changed row count": sum(e - s for s, e in rows),
                              "elements": prod(a[4]), "changed elements": elements}
-    weights = {k for f in (fa, fb) for k, p in f.items() if "/" not in k and p.suffix in (".safetensors", ".gguf")}  # read as tensors
+    weights = {k for f in (fa, fb) for k, p in f.items() if k == "" or ("/" not in k and p.suffix == ".safetensors")}  # read as tensors
     others = {n: "added" if n not in ha else "removed" if n not in hb else "changed"
               for n in sorted((set(ha) | set(hb)) - weights) if ha.get(n) != hb.get(n)}
     meta_diff = None

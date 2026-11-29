@@ -1,8 +1,9 @@
 """kestrom-verify: check a weight edit on your own machine. Every command but generate and summary writes a JSON report with no
-times in it (the same inputs give the same bytes), prints each check as `name: count of total PASS|FAIL`, and exits with status 1
-if one fails. These stop first, with no report: logits when W fails; compare when its range report did not pass, PROMPTS.json does
-not fit the range or the outputs, the outputs are not of the same prompts, or an edited output records an event before its first
-token; range when the edited weights have no output layer file of the same size; diff when a tensor name is in two shards.
+times in it (the same inputs give the same bytes), prints each check as `name: count of total PASS|FAIL`, and exits with status 1 if
+one fails. These stop with no report: logits when W fails or the output layer it loads is not the files' (tied otherwise, or other
+bytes); compare when its range report did not pass, PROMPTS.json does not fit the range or the outputs, or an edited output records
+an event before its first token; compare and measure when the outputs are not of the same prompts; range and logits when the edited
+weights have no output layer file of the same size; diff when a tensor name is in two shards.
   range ORIGINAL EDITED REPORT.json                        the range of a row edit, read from the bytes: the changed rows of the
                                                            output layer, and every other byte the same (W). Folders of
                                                            safetensors, or GGUF files. With no output layer tensor, the output
@@ -19,7 +20,9 @@ token; range when the edited weights have no output layer file of the same size;
                                                            greedy decoding on a running OpenAI-compatible chat server (mlx-serve,
                                                            vLLM, ...): PROMPTS.json {"id", "messages", "body": request fields};
                                                            the tokens from each logprob's bytes (a byte-level BPE vocabulary),
-                                                           which must spell the content (it stops otherwise)
+                                                           which must spell the content (at finish length the last may end inside
+                                                           a character); it stops on anything beside the content
+                                                           (reasoning, tool calls) or a finish other than stop or length
   compare RANGE.json ORIGINAL.jsonl ORIGINAL2.jsonl EDITED.jsonl TOKENIZER REPORT.json [PROMPTS.json]
                                                            greedy outputs against the range: the original twice the same (U0),
                                                            the edited output the same or first different inside the range (G2).
