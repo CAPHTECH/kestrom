@@ -73,7 +73,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from kestrom_verify import report
+from kestrom_verify import report, weights
 
 from . import rules
 
@@ -169,7 +169,7 @@ def model_fingerprint(model_dir: Path) -> dict:
     """Deterministic fingerprint of MODEL (metadata hashes + safetensors shard sizes and SHA-256 hashes)."""
     model_dir = Path(model_dir)
     meta = {name: sha256_file(p) for name in META_FILES if (p := model_dir / name).is_file()}
-    shards = sorted([p.name, p.stat().st_size, sha256_file(p)] for p in model_dir.glob("*.safetensors") if p.is_file())
+    shards = sorted([p.name, p.stat().st_size, sha256_file(p)] for p in weights.shards(model_dir) if p.is_file())
     return {"meta": meta, "shards": shards}
 
 

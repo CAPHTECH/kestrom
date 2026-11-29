@@ -6,7 +6,8 @@ writes a report ends by printing every check as `name: count of total PASS|FAIL`
 is written either way). These stop with no report: `logits` when W fails or the output layer it loads is not the files' (tied
 otherwise, or other bytes); `compare` when its range report did not pass, PROMPTS.json does not fit the range or the outputs, or an
 edited output records an event before its first token; `compare` and `measure` when the outputs are not of the same prompts; `range`
-and `logits` when the edited weights have no output layer file of the same size; `diff` when a tensor name is in two shards; any of
+and `logits` when the edited weights have no output layer file of the same size; `diff` when a tensor name is in two shards, `range`
+and `logits` when one is in two shards of ORIGINAL; any of
 them when a value of the report is not a finite number (a NaN or an infinity, as from a NaN logit). A check
 passes when the count equals the total and the total is not zero (a check over no sequences checked nothing); D over no changes
 passes.

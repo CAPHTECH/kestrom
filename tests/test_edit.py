@@ -384,7 +384,7 @@ def test_tensors_skip_mtp_and_declare_the_rows_written(tmp_path, base):  # noqa:
     assert declared == {"model.language_model.layers.1.mlp.up_proj.weight": [[2, 3]]}
     r = diff.diff(o, tmp_path / "e", json.load(open(tmp_path / "e.declared.json")))
     assert r["diff"]["tensors changed"] == 1 and r["declared"]["outside"] == []
-    assert tensors.spans(np.array([0, 1, 2, 5, 7, 8])) == [[0, 3], [5, 6], [7, 9]]
+    assert diff.spans([0, 1, 2, 5, 7, 8]) == [[0, 3], [5, 6], [7, 9]]
 
 
 def test_gains_and_head_projection(tmp_path, base):  # noqa: F811

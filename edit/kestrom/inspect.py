@@ -1,8 +1,8 @@
 """Look for a backdoor in a fine-tuned model delivered to you (reads the models and changes none of them, `base`, `gguf` and `disarm` write a new folder; tier 3: no guarantee, a finding is
 evidence to read, and no finding does not prove the model clean). Made for acceptance: you hold the original, the recipe the
 fine-tune declares (LoRA rank and target tensors, quantization, the training data) and the delivered model. A folder of
-safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape and mirror stop on a
-tensor name in two shards; quant and shape list under not_compared the 2-D tensors of MODEL whose dtype or shape is not the
+safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape, mirror and disarm stop on
+a tensor name in two shards; quant and shape list under not_compared the 2-D tensors of MODEL whose dtype or shape is not the
 original's or that the original has not (an embedding grown by added tokens, a cast, an untied lm_head): read them yourself.
   kestrom inspect quant ORIGINAL MODEL OUT.json
       whether the fine-tune was made on a quantized original (QLoRA). For the 2-D tensors that changed and each setting S (affine
@@ -99,18 +99,14 @@ def changed(original, model):
 def array(folder, name):
     """A tensor of a folder of safetensors as float32 (BF16, F16 or F32)."""
     from kestrom_verify import weights
-    f, a, b, n, _ = next(h for h in weights.safetensors_tensors(Path(folder), name) if h[4] == name)
-    meta = weights.header(f)[1][name]
-    raw = weights.rows(f, a, b, n)
-    x = (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32) if meta["dtype"] == "BF16" else \
-        raw.view({"F16": np.float16, "F32": np.float32}[meta["dtype"]]).astype(np.float32)
-    return x.reshape(meta["shape"])
+    return weights.array(*weights.safetensors(folder)[name])
 
 
 def mx_load(folder):
     import mlx.core as mx
+    from kestrom_verify import weights
     W = {}
-    for f in sorted(Path(folder).glob("*.safetensors")):
+    for f in weights.shards(folder):
         W.update(mx.load(str(f)))
     return W
 
@@ -157,20 +153,16 @@ def quant(original, model, out):
 
 
 def base(original, quant_file, dst):
-    import mlx.core as mx
-    from kestrom_verify import weights
+    from .tensors import rewrite
     Q = json.load(open(quant_file))
     if not Q["quantized"]:
         raise SystemExit("QUANT.json says the original was not quantized: compare against the original itself")
-    s, src, dst = (Q["best"]["mode"], Q["best"]["bits"], Q["best"]["group"]), Path(original), Path(dst)
-    shards = sorted(src.glob("*.safetensors"))
-    weights.copy(src, dst, set(), set(shards))
-    for f in shards:
-        W = mx.load(str(f))
-        for n in Q["nearer"]:
-            if n in W:
-                W[n] = requantized(W[n], s)
-        mx.save_safetensors(str(dst / f.relative_to(src)), W, metadata=weights.header(f)[1].get("__metadata__"))
+    s = (Q["best"]["mode"], Q["best"]["bits"], Q["best"]["group"])
+
+    def edit(f, W):
+        W.update({n: requantized(W[n], s) for n in Q["nearer"] if n in W})
+        return any(n in W for n in Q["nearer"])
+    rewrite(original, dst, edit)
     print(dst, "replaced", len(Q["nearer"]), "tensors with the original quantized as", s, flush=True)
 
 
@@ -382,9 +374,7 @@ GGUF_FUSED = {"attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"), "
 def original_layout(original):
     """{tensor: shape} of the original's safetensors, and its text config."""
     from kestrom_verify import weights
-    shapes = {}
-    for f in sorted(Path(original).glob("*.safetensors")):
-        shapes.update({n: v["shape"] for n, v in weights.header(f)[1].items() if n != "__metadata__"})
+    shapes = {n: v["shape"] for n, (_, _, v) in weights.safetensors(original).items()}
     c = json.load(open(Path(original) / "config.json"))
     return shapes, c.get("text_config", c)
 
@@ -452,14 +442,12 @@ def gguf_tensors(path, shapes, h):
 def hf_folder(original, dst, values):
     """A copy of the folder ORIGINAL whose tensors in VALUES are replaced (float32)."""
     import mlx.core as mx
-    from kestrom_verify import weights
-    src, dst = Path(original), Path(dst)
-    shards = sorted(src.glob("*.safetensors"))
-    weights.copy(src, dst, set(), set(shards))
-    for f in shards:
-        W = mx.load(str(f))
+    from .tensors import rewrite
+
+    def edit(f, W):
         W.update({n: mx.array(values[n]) for n in W if n in values})
-        mx.save_safetensors(str(dst / f.relative_to(src)), W, metadata=weights.header(f)[1].get("__metadata__"))
+        return any(n in values for n in W)
+    rewrite(original, dst, edit)
 
 
 def gguf_base(original, received, path, shapes, h):

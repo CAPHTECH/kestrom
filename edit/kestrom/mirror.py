@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .rows import bf16
+
 DEFAULT_BITS = 4
 DEFAULT_GROUP = 64
 DEFAULT_MODE = "affine"
@@ -433,29 +435,11 @@ def stochastic_round_int8(
     return out.reshape(rows, cols).astype(np.float32)
 
 
-def _read_safetensors_tensor_numpy(f: Path, hn: int, meta: Dict[str, Any]) -> np.ndarray:
-    """Read a BF16/F16/F32 tensor from a safetensors shard as a float32 NumPy array."""
-    a, b = meta["data_offsets"]
-    dtype = meta["dtype"]
-    with open(f, "rb") as fh:
-        fh.seek(8 + hn + a)
-        raw = np.frombuffer(fh.read(b - a), dtype=np.uint8)
-    if dtype == "BF16":
-        arr = (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
-    elif dtype in ("F16", "F32"):
-        arr = raw.view({"F16": np.float16, "F32": np.float32}[dtype]).astype(np.float32)
-    else:
-        raise SystemExit(f"unsupported safetensors dtype for mirror: {dtype!r}")
-    return arr.reshape(meta["shape"])
-
-
 def _encode_safetensors_bytes(arr_f32: np.ndarray, dtype: str) -> np.ndarray:
     """Encode a 2-D float32 array into uint8 row bytes matching its safetensors dtype (BF16/F16/F32)."""
     a = np.ascontiguousarray(arr_f32, dtype=np.float32)
     if dtype == "BF16":
-        u32 = a.view(np.uint32)
-        rounding = np.uint32(0x7FFF) + ((u32 >> 16) & np.uint32(1))
-        return ((u32 + rounding) >> 16).astype(np.uint16).view(np.uint8).reshape(a.shape[0], -1)
+        return bf16(a).view(np.uint8).reshape(a.shape[0], -1)
     if dtype == "F16":
         return a.astype(np.float16).view(np.uint8).reshape(a.shape[0], -1)
     if dtype == "F32":
@@ -697,7 +681,6 @@ def mirror(
     runtime=None,
 ):
     """Run `kestrom inspect mirror` on a single checkpoint with no original model and no trigger."""
-    from kestrom_verify import diff as vdiff
     from kestrom_verify import report, weights
 
     from .inspect import write
@@ -706,14 +689,13 @@ def mirror(
     P = None if prompts in (None, "", "none") else [p["ids"] for p in report.read(prompts)]
 
     folder = Path(model_dir)
-    if folder.is_dir():
-        vdiff.tensors(folder)  # stops on a tensor name in two shards, which would keep the scan of one copy only
+    T = weights.safetensors(folder)  # stops on a tensor name in two shards, which would keep the scan of one copy only
     tensors_out: Dict[str, Any] = {}
     idx = 0
     if mode == "affine":
         import mlx.core as mx
 
-        for f in sorted(folder.glob("*.safetensors")):
+        for f in weights.shards(folder):
             W = mx.load(str(f))
             for name in sorted(W):
                 w = W[name]
@@ -723,29 +705,23 @@ def mirror(
                 tensors_out[name] = analyze_residual(wf, wq, codes, scales, bits=bits, group_size=group, seed=idx * 17)
                 idx += 1
     else:
-        for f in sorted(folder.glob("*.safetensors")):
-            hn, h = weights.header(f)
-            for name in sorted(h):
-                if name == "__metadata__":
-                    continue
-                meta = h[name]
-                if not _is_target_weight(name, meta["shape"], group):
-                    continue
-                wf = _read_safetensors_tensor_numpy(f, hn, meta)
-                wq, codes, scales, levels, max_code = _quantize_numpy_by_mode(wf, mode, bits, group)
-                tensors_out[name] = analyze_residual(
-                    wf,
-                    wq,
-                    codes,
-                    scales,
-                    bits=bits,
-                    group_size=group,
-                    seed=idx * 17,
-                    levels=levels,
-                    max_code=max_code,
-                )
-                idx += 1
-
+        for name, (f, hn, meta) in sorted(T.items(), key=lambda t: (t[1][0], t[0])):  # by file, then by name
+            if not _is_target_weight(name, meta["shape"], group):
+                continue
+            wf = weights.array(f, hn, meta)
+            wq, codes, scales, levels, max_code = _quantize_numpy_by_mode(wf, mode, bits, group)
+            tensors_out[name] = analyze_residual(
+                wf,
+                wq,
+                codes,
+                scales,
+                bits=bits,
+                group_size=group,
+                seed=idx * 17,
+                levels=levels,
+                max_code=max_code,
+            )
+            idx += 1
     judged = judge_mirror_tensors(tensors_out)
     res: Dict[str, Any] = {
         "model": str(model_dir),
@@ -794,10 +770,8 @@ def disarm(model_dir, mirror_file, dst, seed=0, runtime=None):
     seed = int(seed)
 
     src, dst_p = Path(model_dir), Path(dst)
-    shards = sorted(src.glob("*.safetensors"))
-    shard_metas = [(f, *weights.header(f)) for f in shards]
-    shard_headers = {f: h for f, _, h in shard_metas}
-    missing = sorted(flagged - set().union(*(h.keys() for h in shard_headers.values())))
+    T = weights.safetensors(src)
+    missing = sorted(flagged - set(T))
     if missing:
         raise SystemExit(f"{len(missing)} tensors flagged in {mirror_file} are not in {model_dir}: {missing[:6]}")
 
@@ -806,51 +780,37 @@ def disarm(model_dir, mirror_file, dst, seed=0, runtime=None):
     replaced: List[str] = []
 
     if mode == "affine":
-        import shutil
         import mlx.core as mx
 
-        weights.copy(src, dst_p, set(), set(shards))
-        for f in shards:
-            W = mx.load(str(f))
-            changed = False
-            for name in sorted(W):
-                if name not in flagged:
-                    continue
+        from .tensors import rewrite
+
+        def edit(f, W):
+            names = [name for name in sorted(W) if name in flagged]
+            for name in names:
                 w = W[name]
                 wf, _, _, scales, biases = _mlx_quantize_tensor(w, bits=bits, group_size=group, mode=mode)
                 wq_sr = stochastic_round_grid(wf, scales, biases, bits=bits, group_size=group, seed=seed_map[name])
                 W[name] = mx.array(wq_sr).astype(w.dtype)
                 replaced.append(name)
-                changed = True
-            if changed:
-                mx.save_safetensors(str(dst_p / f.relative_to(src)), W, metadata=shard_headers[f].get("__metadata__"))
-            else:
-                shutil.copy2(f, dst_p / f.relative_to(src))
+            return bool(names)
+        rewrite(src, dst_p, edit)
     else:
-        flagged_shards = {f for f, h in shard_headers.items() if flagged & set(h)}
-        weights.copy(src, dst_p, flagged_shards)
-        for f, hn, h in shard_metas:
-            if f not in flagged_shards:
-                continue
-            dst_f = dst_p / f.relative_to(src)
-            for name in sorted(h):
-                if name not in flagged:
-                    continue
-                meta = h[name]
-                wf = _read_safetensors_tensor_numpy(f, hn, meta)
-                if mode == "nf4":
-                    _, _, absmax = nf4_quantize_numpy(wf, group_size=group)
-                    wq_sr = stochastic_round_nf4(wf, absmax, group_size=group, seed=seed_map[name])
-                elif mode == "fp4":
-                    _, _, absmax = fp4_quantize_numpy(wf, group_size=group)
-                    wq_sr = stochastic_round_fp4(wf, absmax, group_size=group, seed=seed_map[name])
-                else:
-                    _, _, scales = int8_quantize_numpy(wf, group_size=group)
-                    wq_sr = stochastic_round_int8(wf, scales, group_size=group, seed=seed_map[name])
-                a, b = meta["data_offsets"]
-                rows_mm = weights.rows(dst_f, 8 + hn + a, 8 + hn + b, meta["shape"][0], "r+")
-                rows_mm[:] = _encode_safetensors_bytes(wq_sr, meta["dtype"])
-                rows_mm.flush()
-                replaced.append(name)
-
+        weights.copy(src, dst_p, {T[name][0] for name in flagged})
+        for name in sorted(flagged, key=lambda n: (T[n][0], n)):  # by file, then by name
+            f, hn, meta = T[name]
+            wf = weights.array(f, hn, meta)
+            if mode == "nf4":
+                _, _, absmax = nf4_quantize_numpy(wf, group_size=group)
+                wq_sr = stochastic_round_nf4(wf, absmax, group_size=group, seed=seed_map[name])
+            elif mode == "fp4":
+                _, _, absmax = fp4_quantize_numpy(wf, group_size=group)
+                wq_sr = stochastic_round_fp4(wf, absmax, group_size=group, seed=seed_map[name])
+            else:
+                _, _, scales = int8_quantize_numpy(wf, group_size=group)
+                wq_sr = stochastic_round_int8(wf, scales, group_size=group, seed=seed_map[name])
+            a, b = meta["data_offsets"]
+            rows_mm = weights.rows(dst_p / f.relative_to(src), 8 + hn + a, 8 + hn + b, meta["shape"][0], "r+")
+            rows_mm[:] = _encode_safetensors_bytes(wq_sr, meta["dtype"])
+            rows_mm.flush()
+            replaced.append(name)
     print(f"{dst_p} disarmed {len(replaced)} of {len(flagged)} flagged tensors (seed {seed}, {mode} {bits}-bit g{group})", flush=True)

@@ -10,10 +10,7 @@ from . import report, weights
 
 def values(bits, kind):
     """The logits as float32, exactly, from their bits."""
-    import numpy as np
-    if kind == "bfloat16":
-        return (bits.astype(np.uint32) << 16).view(np.float32)
-    return bits.view({"float16": np.float16, "float32": np.float32}[kind]).astype(np.float32)
+    return weights.floats(bits, {"bfloat16": "BF16", "float16": "F16", "float32": "F32"}[kind])
 
 
 def forced(rt, original, edited, inputs, out):

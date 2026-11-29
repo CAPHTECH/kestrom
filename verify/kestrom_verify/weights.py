@@ -22,13 +22,46 @@ def header(file):
 NAMES = {"output": ("lm_head.weight", "output.weight"), "embedding": ("embed_tokens.weight", "token_embd.weight")}  # safetensors (end), GGUF
 
 
+def shards(folder):
+    """The safetensors files of a folder, by name."""
+    return sorted(Path(folder).glob("*.safetensors"))
+
+
+def safetensors(folder):
+    """{tensor name: (file, header length, its header entry)} of a folder of safetensors, by file then as each header lists them;
+    stops on a name in two files, whose readers would keep one copy only."""
+    out = {}
+    for f in shards(folder):
+        n, h = header(f)
+        h.pop("__metadata__", None)
+        for k, v in h.items():
+            if k in out:
+                raise SystemExit(f"{folder}: the tensor {k} is in {out[k][0].name} and in {f.name}")
+            out[k] = (f, n, v)
+    return out
+
+
 def safetensors_tensors(folder, end):
     """(file, first byte, end byte, rows, name) of each tensor whose name ends with end."""
-    for f in sorted(folder.glob("*.safetensors")):
-        n, header_ = header(f)
-        for k, v in header_.items():
-            if k.endswith(end):
-                yield f, 8 + n + v["data_offsets"][0], 8 + n + v["data_offsets"][1], v["shape"][0], k
+    return iter([(f, 8 + n + v["data_offsets"][0], 8 + n + v["data_offsets"][1], v["shape"][0], k)
+                 for k, (f, n, v) in safetensors(folder).items() if k.endswith(end)])
+
+
+def floats(raw, dtype):
+    """The values of BF16, F16 or F32 bytes (or bits) as float32, exactly."""
+    import numpy as np
+    if dtype == "BF16":
+        return (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    if dtype not in ("F16", "F32"):
+        raise SystemExit(f"a tensor of type {dtype}: only BF16, F16 and F32 are read as values")
+    return raw.view({"F16": np.float16, "F32": np.float32}[dtype]).astype(np.float32)
+
+
+def array(file, n, v):
+    """The tensor of a safetensors file (header length n, its header entry v) as float32."""
+    import numpy as np
+    a, b = v["data_offsets"]
+    return floats(np.fromfile(file, np.uint8, b - a, offset=8 + n + a), v["dtype"]).reshape(v["shape"])
 
 
 def output(path, which="output"):

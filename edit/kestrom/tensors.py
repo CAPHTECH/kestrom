@@ -24,7 +24,7 @@ def read(src, layer, name):
     f, a, b, n, full = layer_tensor(src, layer, name)
     if weights.header(f)[1][full]["dtype"] != "BF16":
         raise SystemExit(f"{full} is {weights.header(f)[1][full]['dtype']}, not BF16")
-    return (weights.rows(f, a, b, n).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    return weights.floats(weights.rows(f, a, b, n), "BF16")
 
 
 def heads(src, layer):
@@ -43,7 +43,7 @@ def heads(src, layer):
 def write(src, dst, changes, note=None):
     """A copy of src at dst with each tensor of changes {(layer, name): new float32 values} written in BF16; DST.declared.json
     holds the rows whose bytes changed, and DST.json the note. Every value is checked before anything is written."""
-    from kestrom_verify import weights
+    from kestrom_verify import diff, weights
     src, dst = Path(src), Path(dst)
     found = {key: layer_tensor(src, *key) for key in changes}
     for key, W in changes.items():
@@ -59,7 +59,7 @@ def write(src, dst, changes, note=None):
         rows = np.flatnonzero((np.asarray(r) != new).any(1))
         r[:] = new
         r.flush()
-        declared[full] = spans(rows)
+        declared[full] = diff.spans(rows.tolist())
         print(full, "rows changed", len(rows), flush=True)
     json.dump(declared, open(f"{dst}.declared.json", "w"))
     if note is not None:
@@ -67,15 +67,20 @@ def write(src, dst, changes, note=None):
     return declared
 
 
-def spans(rows):
-    """Sorted row indices -> [[start, end), ...] of the runs."""
-    out = []
-    for i in rows.tolist():
-        if out and out[-1][1] == i:
-            out[-1][1] = i + 1
+def rewrite(src, dst, edit):
+    """A copy of the folder src at dst whose safetensors files edit(file, {name: mx.array}) changes (it returns whether it changed
+    any) are saved again, with their metadata; the other files are linked."""
+    import mlx.core as mx
+    from kestrom_verify import weights
+    src, dst = Path(src), Path(dst)
+    shards = weights.shards(src)
+    weights.copy(src, dst, set(), set(shards))
+    for f in shards:
+        W = mx.load(str(f))
+        if edit(f, W):
+            mx.save_safetensors(str(dst / f.relative_to(src)), W, metadata=weights.header(f)[1].get("__metadata__"))
         else:
-            out.append([i, i + 1])
-    return out
+            (dst / f.relative_to(src)).symlink_to(f.resolve())
 
 
 def units(spec):

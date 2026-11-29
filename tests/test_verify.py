@@ -55,6 +55,13 @@ def test_diff_stops_on_a_tensor_in_two_shards(tmp_path, base):
         diff.diff(o, e, {})
 
 
+def test_range_stops_on_an_output_layer_in_two_shards(tmp_path, base):
+    o = folder(tmp_path / "o", base)
+    write(o / "model-0.safetensors", {"lm_head.weight": base["lm_head.weight"] ^ np.uint16(1)})  # which copy is the output layer?
+    with pytest.raises(SystemExit, match="the tensor lm_head.weight is in"):
+        weights.diff(o, o)
+
+
 def test_diff_compares_a_gguf_file_in_a_folder_as_a_file(tmp_path, base):
     o = folder(tmp_path / "o", base)
     e = folder(tmp_path / "e", base)
