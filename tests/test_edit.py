@@ -308,6 +308,9 @@ def test_loopguard_leaves_the_answer_of_a_prompt_past_think_free(monkeypatch):
     opened = generate.decode(None, Tok(), [5, 6, 99, 98], 32, window=8, think_start=98, think_end=99)
     assert closed[0] == loop and closed[2] == set() and closed[3] == []  # the answer is left free
     assert [d["position"] for d in opened[3] if d["kind"] == "loop"] == [8]
+    loop[:] = [98] + loop  # a template that keeps an earlier turn's thinking, and the model opens its own: watched again from <think>
+    again = generate.decode(None, Tok(), [5, 98, 99, 6], 33, window=8, think_start=98, think_end=99)
+    assert [d["position"] for d in again[3] if d["kind"] == "loop"] == [9]
 
 
 def test_rules_tune_lowers_the_loss_and_keeps_the_rules():
@@ -576,7 +579,7 @@ def test_open_line_spells_the_class_the_rules_answer(tmp_path):
     P, AB = [9, 9], ("ab\n", ["ab\n", "c\n"], None)
 
     def steps(toks, tops, ban=(), think=(None, None), thinking=False, note=None, loop=False):  # the tokens taken at the steps after toks, and the events
-        procs, out, spelled = generate.processors(list(toks), list(ban), loop, think[1], Tok(), (*AB[:2], note), spelled := [], think, thinking), [], spelled
+        procs, out, spelled = generate.processors(list(toks), list(ban), loop, Tok(), (*AB[:2], note), spelled := [], think, thinking), [], spelled
         for top in tops:
             z = row(*top)
             for f in procs:

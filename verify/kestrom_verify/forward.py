@@ -66,7 +66,7 @@ def forced(rt, original, edited, inputs, out):
         if totals["sequences"] % 50 == 0:
             print(totals, flush=True)
     use_original()
-    totals["answer_max_changed_logit"] = high
+    totals["answer_max_changed_logit"] = high if rows else None  # -inf over no sequence
     report.finish(out, dict(r, inputs={Path(inputs).name: report.sha(inputs)}, forced=totals, rows=rows))
 
 

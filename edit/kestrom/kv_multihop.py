@@ -886,9 +886,13 @@ def _match_and_rank(
             if matched:
                 hits.append(entry_by_key[did])
     else:
-        data = dict(prompt_data, text=query_text)  # the prompt's values and steps, as the kv line of kestrom generate reads them
+        steps = prompt_data.get("steps")
+        last = dict(steps[-1] if isinstance(steps, list) else prompt_data)  # the rules read the last step for this turn
+        if hop_expand or "text" not in last:  # the first hop reads the prompt's text, as the kv line of kestrom generate
+            last["text"] = query_text
         if "hop_expand" in bank["rules"]["inputs"]:
-            data["values"] = {**data.get("values", {}), "hop_expand": int(hop_expand)}
+            last["values"] = {**last.get("values", {}), "hop_expand": int(hop_expand)}
+        data = dict(prompt_data, steps=steps[:-1] + [last]) if isinstance(steps, list) else last
         hits = [
             e
             for e in kv.match_entries(bank, data, max_match=max(1, len(bank["entries"])))
@@ -981,10 +985,11 @@ def run_multihop_prompts(
 
     for x in prompts:
         ids = [int(t) for t in x["ids"]]
-        query_text = x.get("question") or (x.get("data") or {}).get("text") or x.get("text")
+        d = x.get("data") or {}
+        query_text = x.get("question") or d.get("text") or (d["steps"][-1].get("text") if isinstance(d.get("steps"), list) else None) or x.get("text")
         if not isinstance(query_text, str) or not query_text.strip():
             raise SystemExit(
-                f"prompt {x.get('id')}: multihop requires 'question', 'data.text', or 'text' (ids-only prompts are refused)"
+                f"prompt {x.get('id')}: multihop requires 'question', 'data.text', the text of the last of 'data.steps', or 'text' (ids-only prompts are refused)"
             )
         route_diag = None
         active = []

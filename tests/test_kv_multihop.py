@@ -436,6 +436,10 @@ def test_multihop_matches_with_the_prompts_data(tmp_path):
     rows = kv_multihop.run_multihop_prompts(None, tok, bank, [x], max_tokens=16, probe_mode="structured", compose_cache=FakeCompose(),
                                             decode_fn=lambda f, c, m: (sufficient, "stop", sufficient + [1]), make_cache_fn=lambda m: ("plain",))
     assert rows[0]["provenance"] == ["billing"]  # vip is read from data.values, as the kv line of kestrom generate reads it
+    x["data"] = {"steps": [{"text": "hello", "values": {"vip": 0}}, {"text": "billing?", "values": {"vip": 1}}]}
+    rows = kv_multihop.run_multihop_prompts(None, tok, bank, [x], max_tokens=16, probe_mode="structured", compose_cache=FakeCompose(),
+                                            decode_fn=lambda f, c, m: (sufficient, "stop", sufficient + [1]), make_cache_fn=lambda m: ("plain",))
+    assert rows[0]["provenance"] == ["billing"]  # and from the last of its steps
 
 
 def test_multihop_index_explicit_only_and_key_mismatch_refused(tmp_path):

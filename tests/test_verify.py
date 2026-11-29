@@ -394,7 +394,7 @@ def test_hashed_keeps_two_files_of_the_same_name(tmp_path):
     (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
     (tmp_path / "a" / "out.jsonl").write_text("1"), (tmp_path / "b" / "out.jsonl").write_text("2"), (tmp_path / "e.jsonl").write_text("3")
     h = report.hashed([tmp_path / "a" / "out.jsonl", tmp_path / "b" / "out.jsonl", tmp_path / "e.jsonl"])
-    assert len(h) == 3 and h["e.jsonl"] == report.sha(tmp_path / "e.jsonl") and str(tmp_path / "a" / "out.jsonl") in h
+    assert list(h) == ["out.jsonl 1", "out.jsonl 2", "e.jsonl"] and h["out.jsonl 2"] == report.sha(tmp_path / "b" / "out.jsonl")
 
 
 def test_llama_server_on_a_free_port_and_stops_when_it_exits(tmp_path, monkeypatch):

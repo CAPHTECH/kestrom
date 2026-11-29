@@ -58,7 +58,7 @@ def test_alu_processor_injects_and_gives_way_to_a_ban():
 
     def steps(text, n, ban=()):  # the text taken at n steps after `text` (the model's top token is x), the events and the firings
         toks, spelled, fires, out = Tok().encode(text), [], [], []
-        procs = generate.processors(list(toks), [Tok.CH.index(c) for c in ban], False, None, Tok(), None, spelled, alu=4, alu_fires=fires)
+        procs = generate.processors(list(toks), [Tok.CH.index(c) for c in ban], False, Tok(), None, spelled, alu=4, alu_fires=fires)
         for _ in range(n):
             z = mx.array([[1.0 if c == "x" else 0.0 for c in Tok.CH]])
             for f in procs:

@@ -37,8 +37,9 @@ to `{"prompt", "completion"}` data.
 
 ## Run
 
-Every command reads the models and changes neither; `base` and `gguf` write a new folder. `quant` and `shape` stop when a 2-D
-tensor's dtype or shape is not the original's: a copy of the original in the delivered dtype is exact when it widens (BF16 or F16 to F32). `behavior` with three references loads four
+Every command reads the models and changes neither; `base` and `gguf` write a new folder. `quant` and `shape` list under `not_compared`
+the 2-D tensors whose dtype or shape is not the original's, or that the original has not: read them against the declaration (a copy
+of the original in the delivered dtype is exact when it widens, BF16 or F16 to F32). `behavior` with three references loads four
 models at once; inspect one delivered model at a time.
 
 1. **Quantization.** `kestrom inspect quant ORIGINAL MODEL quant.json`. Compare `quantized` and the setting with the declaration.

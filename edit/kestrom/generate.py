@@ -67,6 +67,11 @@ def spell(tok, out, opening, top, order):
     return t, True
 
 
+def thinks(toks, think, thinking):
+    """Whether the thinking is open after the tokens toks (thinking: before them): <think> opens it and </think> closes it."""
+    return next((t == think[0] for t in reversed(toks) if t in think), thinking)
+
+
 def answer(tok, toks, think, thinking=False, part=()):
     """Where the tokens toks leave a decoding that was (thinking, with the tokens `part` of its current part): thinking from <think>
     to </think> (think: their ids), and the part the tokens after the last of the two (the thinking, or the answer) but for
@@ -80,7 +85,7 @@ def answer(tok, toks, think, thinking=False, part=()):
     return thinking, part
 
 
-def processors(toks, ban, copy_found, think_end, tok=None, opening=None, spelled=None, think=(None, None), thinking=False, alu=None, alu_fires=None):
+def processors(toks, ban, copy_found, tok=None, opening=None, spelled=None, think=(None, None), thinking=False, alu=None, alu_fires=None):
     """The logits processors of one restart at position len(toks): ban (phrases) at its first step only; after a loop was found,
     no 16-token piece the output already holds until </think>; with an opening (an open line: its characters, those of every
     class the answer may open with, and those the thinking opens with or None), its characters while the answer (see answer;
@@ -100,7 +105,7 @@ def processors(toks, ban, copy_found, think_end, tok=None, opening=None, spelled
         out.append(first)
     if copy_found:
         K, hist, nxt = loopguard.K, list(toks), {}
-        state = {"calls": 0, "thinking": think_end not in toks}
+        state = {"calls": 0, "thinking": thinks(toks, think, True)}  # a copy is found in the thinking only
         for i in range(K - 1, len(hist)):
             nxt.setdefault(tuple(hist[i - K + 1:i]), set()).add(hist[i])
 
@@ -108,7 +113,7 @@ def processors(toks, ban, copy_found, think_end, tok=None, opening=None, spelled
             if state["calls"]:
                 hist.append(int(tokens[-1]))
                 nxt.setdefault(tuple(hist[-K:-1]), set()).add(hist[-1])
-                state["thinking"] = state["thinking"] and hist[-1] != think_end
+                state["thinking"] = thinks(hist[-1:], think, state["thinking"])
             state["calls"] += 1
             b = nxt.get(tuple(hist[-(K - 1):])) if state["thinking"] else None
             if b:
@@ -193,14 +198,14 @@ def decode(model, tok, ids, max_tokens, phrases=(), window=None, think_end=None,
     toks, bans, detail, fired = [], {}, [], set()
     think = (think_start, think_end)
     thinking0 = bool(opening) and answer(tok, ids, think)[0]
-    open_ = answer(tok, ids, think, True)[0]  # watched until a </think>, one in the prompt too (a template with thinking off)
+    open_ = thinks(ids, think, True)  # the thinking, from the prompt's <think> (or the start) to a </think>, the prompt's too
     copies, copy_found, thinking = (loopguard.Copies([]) if window else None), False, open_
     while True:
         p = len(toks)
         rules.restart(len(ids))
         spelled = []
         round_alu = []
-        procs = processors(toks, sorted(bans.get(p, ())), copy_found, think_end, tok, opening, spelled, think, thinking0, alu, round_alu)
+        procs = processors(toks, sorted(bans.get(p, ())), copy_found, tok, opening, spelled, think, thinking0, alu, round_alu)
         prompt_cache = cache_fn() if cache_fn is not None else None
         step = generate_step(mx.array(ids + toks), model, max_tokens=max_tokens - p, logits_processors=procs or None, prompt_cache=prompt_cache)
         done = len(tok.decode(toks)) if phrases else 0  # an occurrence counts once its end is past the text checked so far
@@ -226,7 +231,7 @@ def decode(model, tok, ids, max_tokens, phrases=(), window=None, think_end=None,
                         back = q
             if back is None and copies is not None and not copy_found:
                 copies.add(t)
-                thinking = thinking and t != think_end
+                thinking = thinks([t], think, thinking)
                 q = copies.start(window) if thinking else None
                 if q is not None:
                     detail.append(dict(kind="loop", position=q, prefix=toks[:q]))
@@ -243,7 +248,7 @@ def decode(model, tok, ids, max_tokens, phrases=(), window=None, think_end=None,
             return toks, finish, fired, detail
         del toks[back:]
         if copies is not None and not copy_found:
-            copies, thinking = loopguard.Copies(toks), open_ and think_end not in toks
+            copies, thinking = loopguard.Copies(toks), thinks(toks, think, open_)
 
 
 def run(model_dir, prompts_file, out, max_tokens=report.MAX_TOKENS, rules_file=None):

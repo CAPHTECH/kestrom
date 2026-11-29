@@ -16,9 +16,10 @@ def sha(path):
 
 
 def hashed(files):
-    """{file name: SHA-256} of the files, by the path as given where two have the same name (so no hash is lost)."""
+    """{file name: SHA-256} of the files; where two have the same name, the name and its place among them ("out.jsonl 2"), so no hash is
+    lost and the bytes do not depend on the folders."""
     names = [Path(f).name for f in files]
-    return {n if names.count(n) == 1 else str(f): sha(f) for n, f in zip(names, files)}
+    return {n if names.count(n) == 1 else f"{n} {i}": sha(f) for i, (n, f) in enumerate(zip(names, files), 1)}
 
 
 def read(path):

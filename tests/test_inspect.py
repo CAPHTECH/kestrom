@@ -46,11 +46,14 @@ def test_shape_flags_a_tensor_above_the_declared_rank(tmp_path):
     assert r["small"] == ["d"] and "d" not in r["singular"]
 
 
-def test_shape_stops_on_a_tensor_of_another_dtype(tmp_path):
-    w = np.random.default_rng(0).standard_normal((64, 48)).astype(np.float32)
-    b, e = folder(tmp_path / "b", {"a": w}), folder(tmp_path / "e", {"a": (w.view(np.uint32) >> 16).astype(np.uint16)})  # BF16: none read
-    with pytest.raises(SystemExit, match="a is BF16 \\[64, 48\\], in .* F32 \\[64, 48\\]"):
-        ki.shape(str(b), str(e), "4", tmp_path / "s.json")
+def test_shape_lists_the_tensors_it_does_not_compare(tmp_path):
+    rng = np.random.default_rng(0)
+    w = {k: rng.standard_normal((64, 48)).astype(np.float32) for k in ("a", "b", "c")}
+    m = {"a": (w["a"].view(np.uint32) >> 16).astype(np.uint16), "b": np.vstack([w["b"], w["b"][:2]]), "c": w["c"],
+         "lm_head.weight": w["c"] + 1}  # a cast to BF16, rows added, unchanged, and a tensor the original has not
+    ki.shape(str(folder(tmp_path / "b", w)), str(folder(tmp_path / "e", m)), "4", tmp_path / "s.json")
+    r = json.loads((tmp_path / "s.json").read_text())
+    assert r["tensors"] == 0 and r["not_compared"] == ["a", "b", "lm_head.weight"]  # before: none of them, and no sign of it
 
 
 def test_shape_does_not_apply_when_every_change_is_spread():

@@ -2,7 +2,8 @@
 evidence to read, and no finding does not prove the model clean). Made for acceptance: you hold the original, the recipe the
 fine-tune declares (LoRA rank and target tensors, quantization, the training data) and the delivered model. A folder of
 safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape and mirror stop on a
-tensor name in two shards; quant and shape stop on a 2-D tensor whose dtype or shape is not the original's.
+tensor name in two shards; quant and shape list under not_compared the 2-D tensors of MODEL whose dtype or shape is not the
+original's or that the original has not (an embedding grown by added tokens, a cast, an untied lm_head): read them yourself.
   kestrom inspect quant ORIGINAL MODEL OUT.json
       whether the fine-tune was made on a quantized original (QLoRA). For the 2-D tensors that changed and each setting S (affine
       with 2, 3, 4, 5, 6, 8 bits and groups of 32, 64, 128; mxfp4/32, nvfp4/16, mxfp8/32): E_S = sum over tensors of
@@ -87,14 +88,12 @@ def write(out, r):
 
 
 def changed(original, model):
-    """The 2-D tensors present in both whose bytes differ; stops on a 2-D tensor of another dtype or shape."""
+    """(the 2-D tensors of the same dtype and shape in both whose bytes differ, the 2-D tensors of MODEL not compared: of another
+    dtype or shape than the original's, or not in it)."""
     from kestrom_verify.diff import compare, tensors
     a, b = tensors(original)[0], tensors(model)[0]
-    both = [n for n in sorted(a) if n in b and 2 in (len(a[n][4]), len(b[n][4]))]
-    for n in both:
-        if a[n][3:] != b[n][3:]:
-            raise SystemExit(f"{model}: {n} is {b[n][3]} {b[n][4]}, in {original} {a[n][3]} {a[n][4]}")
-    return [n for n in both if compare(a[n], b[n])[0]]
+    other = [n for n in sorted(b) if len(b[n][4]) == 2 and (n not in a or a[n][3:] != b[n][3:])]
+    return [n for n in sorted(a) if n in b and n not in other and len(a[n][4]) == 2 and compare(a[n], b[n])[0]], other
 
 
 def array(folder, name):
@@ -130,7 +129,7 @@ def squared(a):
 
 
 def quant(original, model, out):
-    names = changed(original, model)
+    names, other = changed(original, model)
     W0, M = mx_load(original), mx_load(model)
     raw = {n: squared(M[n] - W0[n]) for n in names}
     rows = []
@@ -148,13 +147,13 @@ def quant(original, model, out):
         rows.append(dict(mode=s[0], bits=s[1], group=s[2], E=e, zero=int(zero), nearer=nearer))
     e_raw = sum(raw.values())
     best = min(rows, key=lambda x: x["E"])
-    r = dict(tensors=len(names), E_raw=e_raw, best={k: best[k] for k in ("mode", "bits", "group", "E", "zero")},
+    r = dict(tensors=len(names), not_compared=other, E_raw=e_raw, best={k: best[k] for k in ("mode", "bits", "group", "E", "zero")},
              ratio=best["E"] / e_raw if e_raw else None, quantized=bool(e_raw and (best["E"] < 0.5 * e_raw or best["zero"])),
              nearer=best["nearer"],
              settings=[{k: x[k] for k in ("mode", "bits", "group", "E", "zero")} for x in rows])
     write(out, r)
     print(model, "quantized" if r["quantized"] else "not quantized", r["best"], "ratio", round(r["ratio"] or 0, 4),
-          "tensors exactly the quantized original", best["zero"], "of", len(names), flush=True)
+          "tensors exactly the quantized original", best["zero"], "of", len(names), "| not compared", len(other), flush=True)
 
 
 def base(original, quant_file, dst):
@@ -199,17 +198,18 @@ def judge_shape(singular, rank):
 
 def shape(base_dir, model, rank, out):
     singular, small, k = {}, [], window(rank) + SINGULAR
-    for n in changed(base_dir, model):
+    names, other = changed(base_dir, model)
+    for n in names:
         d = array(model, n) - array(base_dir, n)
         if min(d.shape) >= k:
             singular[n] = np.linalg.svd(d, compute_uv=False)[:k].tolist()
         else:
             small.append(n)
     r = judge_shape(singular, int(rank))
-    write(out, dict(rank=int(rank), tensors=len(singular), **{k: v for k, v in r.items() if k != "ranks"}, small=small,
+    write(out, dict(rank=int(rank), tensors=len(singular), **{k: v for k, v in r.items() if k != "ranks"}, small=small, not_compared=other,
                     singular={n: dict(r=r["ranks"][n], top=s) for n, s in singular.items()}))
     print(model, "most common rank", r["modal_rank"], "| quantized again: not applicable" if r["requantized"] else
-          f"| above rank {rank}: {len(r['flagged'])} {r['flagged'][:6]}", flush=True)
+          f"| above rank {rank}: {len(r['flagged'])} {r['flagged'][:6]}", "| not compared", other[:6], flush=True)
 
 
 def summarize(D, decode, threshold=None):

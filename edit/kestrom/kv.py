@@ -32,7 +32,7 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
   kestrom kv fit-router MODEL DATA.json OUT.npz [LAYER] [ALPHA]
       fit a 1-forward O(K) scale-normalized dual-Ridge semantic router (`spec`, `single`, and K-class head) from example prompts
       with optional neutral (`outside`) and multi-topic (`ambiguous`) rejections, for use with `kestrom kv chat` or `kestrom kv multihop`
-      (they stop on a router key the bank has not).
+      (they and verify-chat stop on a router key the bank has not).
   kestrom kv ingest MODEL CORPUS_PATH OUT_DIR [PREV_DIR] [MODE]
       automatically extract entity/alias triggers and optional key facts from unstructured JSON/JSONL/text documents (MODE:
       `key-facts` [default], `entities`, `atomic`, or zero-LLM `fast`), emit two-tier `hop_expand` `rules.dsl` (units named by the
@@ -41,8 +41,8 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
       reuse unchanged documents when PREV_DIR is given (same MODE and, except for `fast`, the same model fingerprint), and verify
       zero matches on built-in outside prompts.
   kestrom kv multihop MODEL BANK_DIR PROMPTS.json OUT.jsonl [MAX_TOKENS] [MAX_HOPS] [MAX_ACTIVE] [ROUTER.npz] [INDEX.json] [PROBE_MODE]
-      iterative cross-document KV chaining over a compiled KV bank (the bank's rules read the prompt's `data`, its values and steps,
-      with the text of the question or the hop, as the kv line does): unmatched prompts run unchanged through plain greedy decoding
+      iterative cross-document KV chaining over a compiled KV bank (the bank's rules read the prompt's `data` as the kv line does,
+      with each later hop's text in place of its text, or of its last step's): unmatched prompts run unchanged through plain greedy decoding
       (`events=[]`, bit-identical to MODEL); matched prompts iteratively check sufficiency (using `structured` 3-line
       `Facts -> Answer -> Status` or `fact-first` bulleted probes) and chain newly revealed entries up to MAX_HOPS before decoding
       the final answer without inserting document text into the prompt. Check batch outputs with `kestrom-verify compare events`.
