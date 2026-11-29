@@ -395,3 +395,44 @@ def test_hashed_keeps_two_files_of_the_same_name(tmp_path):
     (tmp_path / "a" / "out.jsonl").write_text("1"), (tmp_path / "b" / "out.jsonl").write_text("2"), (tmp_path / "e.jsonl").write_text("3")
     h = report.hashed([tmp_path / "a" / "out.jsonl", tmp_path / "b" / "out.jsonl", tmp_path / "e.jsonl"])
     assert len(h) == 3 and h["e.jsonl"] == report.sha(tmp_path / "e.jsonl") and str(tmp_path / "a" / "out.jsonl") in h
+
+
+def test_llama_server_on_a_free_port_and_stops_when_it_exits(tmp_path, monkeypatch):
+    import socket
+    import sys
+
+    from kestrom_verify import llama
+    busy = socket.socket()  # a server already running on the old fixed port answered in place of the one started
+    try:
+        busy.bind(("127.0.0.1", 9931))
+        busy.listen()
+    except OSError:
+        pass
+    fake = tmp_path / "llama-server"
+    fake.write_text(f"""#!{sys.executable}
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+if "--fail" in open({str(tmp_path / 'mode')!r}).read():
+    sys.exit(3)
+class H(BaseHTTPRequestHandler):
+    def reply(self, x):
+        b = json.dumps(x).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        self.reply({{"status": "ok"}})
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply({{"tokens": [7, 8, 2], "stop_type": "eos"}})
+    def log_message(self, *a):
+        pass
+HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
+""")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{__import__('os').environ['PATH']}")
+    (tmp_path / "mode").write_text("ok")
+    rows = llama.generate("m.gguf", [{"id": 0, "ids": [1, 2, 3]}], str, *llama.GREEDY, tmp_path / "log")
+    assert [(r["finish"], r["tokens"]) for r in rows] == [("stop", [7, 8])]
+    (tmp_path / "mode").write_text("--fail")
+    with pytest.raises(SystemExit, match="llama-server exited with 3"):
+        llama.generate("m.gguf", [{"id": 0, "ids": [1, 2, 3]}], str, *llama.GREEDY, tmp_path / "log")
+    busy.close()
