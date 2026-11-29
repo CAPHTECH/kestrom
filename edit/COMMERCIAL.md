@@ -40,8 +40,8 @@ What is not in it:
   agreement. A license that covers your customers or client engagements is set by a written agreement.
 - A warranty. The software comes as is (the No Liability section of the license).
 
-The commercial license is governed by the laws of Japan, and the Tokyo District Court has exclusive jurisdiction in the first
-instance over any dispute about it.
+The commercial license is governed by the laws of Japan, and the Matsumoto Branch of the Nagano District Court has exclusive
+jurisdiction in the first instance over any dispute about it.
 
 Before you buy: `kestrom ifc`, `kestrom inspect mirror`/`disarm`, and `kestrom-verify` (`generate torch`, `compare events`,
 `diff`) are tested on both Apple Silicon (MLX; `torch` on MPS) and Linux/NVIDIA CUDA (`torch`). `kestrom-verify container` (GGUF and safetensors
