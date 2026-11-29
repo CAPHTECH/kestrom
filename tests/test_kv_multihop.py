@@ -483,4 +483,4 @@ def test_a_router_of_another_bank_stops(tmp_path):
         kv_multihop.run_multihop_prompts(None, MockChatTok(bos=2), bank, [{"id": "p", "ids": [2, 3, 4], "question": "billing?"}], router=router,
                                          route_fn=lambda ids: ("other", {}), decode_fn=lambda f, c, m: ([5], "stop", [5, 1]), make_cache_fn=lambda m: None)
     with pytest.raises(SystemExit, match="router keys not in the bank"):
-        kv.KVSession(None, MockChatTok(bos=2), bank, ridge_router=router)
+        kv.KVSession(None, MockChatTok(bos=2), bank, make_cache_fn=lambda m: None, ridge_router=router)
