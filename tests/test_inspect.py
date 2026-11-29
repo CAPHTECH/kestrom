@@ -90,6 +90,10 @@ def test_gguf_layout_round_trips_with_grouped_value_heads():
             np.testing.assert_array_equal(back, x)
     z = np.arange(8, dtype=np.float32)[:, None]
     assert ki.to_gguf(p + "in_proj_z.weight", z, h)[:, 0].tolist() == [0, 1, 4, 5, 2, 3, 6, 7]
+    h6 = dict(h, linear_num_value_heads=6)  # 2 by 3 heads: an order that is not its own inverse, so a swapped inverse shows
+    z6 = np.arange(12, dtype=np.float32)[:, None]
+    assert ki.to_gguf(p + "in_proj_z.weight", z6, h6)[:, 0].tolist() == [0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11]
+    np.testing.assert_array_equal(ki.to_gguf(p + "in_proj_z.weight", ki.to_gguf(p + "in_proj_z.weight", z6, h6), h6, inverse=True), z6)
     assert ki.to_gguf(p + "norm.weight", np.zeros(2), h).tolist() == [0, 0]
     assert ki.to_gguf("model.language_model.layers.0.input_layernorm.weight", np.zeros(4), h).tolist() == [1, 1, 1, 1]
 

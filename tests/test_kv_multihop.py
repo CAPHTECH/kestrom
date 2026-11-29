@@ -47,13 +47,14 @@ def test_quantized_cache_roundtrip_all_types(tmp_path):
     pytest.importorskip("mlx_lm")
     from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
+    r = lambda shape, k: mx.random.normal(shape, key=mx.random.key(k)).astype(mx.bfloat16)  # noqa: E731 (a constant quantizes exactly)
     c_kv = KVCache()
-    c_kv.update_and_fetch(mx.ones((1, 2, 16, 64), mx.bfloat16) * 0.5, mx.ones((1, 2, 16, 64), mx.bfloat16) * -0.25)
+    c_kv.update_and_fetch(r((1, 2, 16, 64), 0), r((1, 2, 16, 64), 1))
     c_rot = RotatingKVCache(max_size=32, keep=0)
-    c_rot.update_and_fetch(mx.ones((1, 2, 12, 128), mx.bfloat16) * 0.75, mx.ones((1, 2, 12, 128), mx.bfloat16) * 0.25)
+    c_rot.update_and_fetch(r((1, 2, 12, 128), 2), r((1, 2, 12, 128), 3))
     c_arr = ArraysCache(size=2)
     c_arr[0] = mx.zeros((1, 4, 64), mx.bfloat16)
-    c_arr[1] = mx.ones((1, 8, 64), mx.bfloat16) * 0.125
+    c_arr[1] = r((1, 8, 64), 4)
 
     for bits, storage in ((8, "q8"), (4, "q4")):
         out_f = tmp_path / f"cache_{storage}.safetensors"
@@ -64,8 +65,9 @@ def test_quantized_cache_roundtrip_all_types(tmp_path):
         assert isinstance(loaded[1], RotatingKVCache) and loaded[1].offset == 12
         assert isinstance(loaded[2], ArraysCache)
         assert loaded[0].keys.dtype == mx.bfloat16
-        assert float(mx.max(mx.abs(loaded[0].state[0] - c_kv.state[0])).item()) < 0.08
-        assert float(mx.max(mx.abs(loaded[1].state[0] - c_rot.state[0])).item()) < 0.08
+        for got, want in ((loaded[0].state[0], c_kv.state[0]), (loaded[1].state[0], c_rot.state[0]), (loaded[2][1], c_arr[1])):
+            q = mx.dequantize(*mx.quantize(want, group_size=kv.QUANT_GROUP_SIZE, bits=bits), group_size=kv.QUANT_GROUP_SIZE, bits=bits)
+            assert mx.array_equal(got, q.astype(want.dtype)).item() and not mx.array_equal(got, want).item()  # its codes, and lossy
 
 
 def test_compile_lazy_storage_and_storage_switch(tmp_path, monkeypatch):
