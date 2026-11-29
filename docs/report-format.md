@@ -10,7 +10,7 @@ Every report is one JSON object written with `indent=1` and no times. The keys p
 | `forced` | `logits` | Totals: `sequences`, `positions`, `original_equal`, `other_equal`, `positions_other_equal`, `positions_top_changed`, `answer_positions`, `answer_edited_top_changed`, `answer_max_changed_logit`; tied to the embedding, also `sequences_outside` (G1 not checked; `other_equal` counts only the others) |
 | `range` | `compare` | `{"events": ...}` or `{range report name: SHA-256}` |
 | `prompts` | `compare` with a range tied to the embedding | `{file name: SHA-256}` of PROMPTS.json |
-| `generations` | `compare`, `measure` | `{file name: SHA-256}` of the greedy outputs |
+| `generations` | `compare`, `measure` | `{file name: SHA-256}` of the greedy outputs (by the path as given where two have the same name) |
 | `greedy` | `compare` | Totals: `prompts`, `original twice the same`, `same`, `same or first difference in the range` (over the prompts checked), tied to the embedding `prompts with a changed id` (not checked), and the events or range tokens in the edited outputs |
 | `measure` | `measure` | Totals: `sequences`, `original_equal`, `positions`, `positions_all_equal`, `positions_top_changed`, `sequences_all_equal`, `max_abs_top_logit_difference` |
 | `measure greedy` | `measure` | `prompts`, `original twice the same`, `same` |

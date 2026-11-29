@@ -3,7 +3,8 @@ times in it (the same inputs give the same bytes), prints each check as `name: c
 one fails. These stop with no report: logits when W fails or the output layer it loads is not the files' (tied otherwise, or other
 bytes); compare when its range report did not pass, PROMPTS.json does not fit the range or the outputs, or an edited output records
 an event before its first token; compare and measure when the outputs are not of the same prompts; range and logits when the edited
-weights have no output layer file of the same size; diff when a tensor name is in two shards.
+weights have no output layer file of the same size; diff when a tensor name is in two shards; any of them when a value of the
+report is not a finite number (a NaN or an infinity, as from a NaN logit).
   range ORIGINAL EDITED REPORT.json                        the range of a row edit, read from the bytes: the changed rows of the
                                                            output layer, and every other byte the same (W). Folders of
                                                            safetensors, or GGUF files. With no output layer tensor, the output

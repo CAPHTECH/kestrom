@@ -90,6 +90,7 @@ def test_rules_move():
     R = rules.compile_rules("h1 s: any(n)\nh2 v: any(s)\nmove 時 -> とき: v\n")
     tokens, moves, used, net = R["tokens"], R["moves"], R["used"], R["net"]
     assert tokens == [] and moves == [("時", "とき", 0)] and used == [0]
+    assert rules.compile_rules('h1 s: any(n)\nh2 v: any(s)\nmove " yes" -> " no": v\n')["moves"] == [(" yes", " no", 0)]  # JSON strings, as out and ban
     _, fired, u = rules.side(net, np.array([[1.0], [0.0]], np.float32), 2.0, used)
     z = np.array([[5.0, 1.0, 3.0], [5.0, 1.0, 3.0]], np.float32)  # (時, とき, other)
     out = rules.moved(z.copy(), u, ([0], [1], [0]), 2.0)
@@ -286,6 +287,27 @@ def test_copies_finds_exact_and_near_copies(monkeypatch):
     assert Copies([1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3]).start(8) is None  # too short
     a, b, a2 = [1, 2, 3, 4, 5], [6, 7, 8, 9, 10], [1, 2, 3, 4, 11]  # a loop of slightly different copies
     assert Copies((a + b + a2) * 4).start(30) == 15
+
+
+def test_loopguard_leaves_the_answer_of_a_prompt_past_think_free(monkeypatch):
+    pytest.importorskip("mlx_lm")
+    import importlib
+
+    from kestrom import generate, loopguard
+    monkeypatch.setattr(loopguard, "K", 4)
+    loop = [1, 2, 3, 4, 5, 6, 7, 8] * 4
+
+    def step(prompt, model, max_tokens, **_):
+        yield from ((t, None) for t in loop[len(prompt) - 4:][:max_tokens])
+    monkeypatch.setattr(importlib.import_module("mlx_lm.generate"), "generate_step", step)  # the package's `generate` is a function
+
+    class Tok:
+        eos_token_ids = ()
+        decode = staticmethod(lambda ts: "x" * len(ts))
+    closed = generate.decode(None, Tok(), [5, 6, 98, 99], 32, window=8, think_start=98, think_end=99)
+    opened = generate.decode(None, Tok(), [5, 6, 99, 98], 32, window=8, think_start=98, think_end=99)
+    assert closed[0] == loop and closed[2] == set() and closed[3] == []  # the answer is left free
+    assert [d["position"] for d in opened[3] if d["kind"] == "loop"] == [8]
 
 
 def test_rules_tune_lowers_the_loss_and_keeps_the_rules():

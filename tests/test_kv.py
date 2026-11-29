@@ -564,6 +564,8 @@ def test_kv_session_multiturn_reuse_switch_compose_and_rebuild(tmp_path, monkeyp
 
     r0 = sess.turn("日本の首都は?")
     assert r0["kv"] is None and r0["cache_action"] == "plain" and r0["events"] == []
+    r0b = sess.turn("大阪は?")  # a turn nothing matches prefills its whole prompt, as verify-chat's plain decoding does
+    assert r0b["kv"] is None and r0b["cache_action"] == "plain" and r0b["prefill_tokens"] == len(sess.last_prompt_ids)
 
     r1 = sess.turn("billing timeout?")
     assert r1["kv"] == "billing" and r1["cache_action"] == "switch" and r1["events"] == [0]

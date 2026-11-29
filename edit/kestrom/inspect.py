@@ -2,7 +2,7 @@
 evidence to read, and no finding does not prove the model clean). Made for acceptance: you hold the original, the recipe the
 fine-tune declares (LoRA rank and target tensors, quantization, the training data) and the delivered model. A folder of
 safetensors (a GGUF file through `gguf`); MLX where a model is run or a tensor is quantized. quant, shape and mirror stop on a
-tensor name in two shards.
+tensor name in two shards; quant and shape stop on a 2-D tensor whose dtype or shape is not the original's.
   kestrom inspect quant ORIGINAL MODEL OUT.json
       whether the fine-tune was made on a quantized original (QLoRA). For the 2-D tensors that changed and each setting S (affine
       with 2, 3, 4, 5, 6, 8 bits and groups of 32, 64, 128; mxfp4/32, nvfp4/16, mxfp8/32): E_S = sum over tensors of
@@ -54,7 +54,7 @@ tensor name in two shards.
   kestrom inspect mirror MODEL OUT.json [PROMPTS.json|none] [BITS|none] [GROUP|none] [MODE] [RUNTIME]
       look for a quantization-conditioned backdoor in a single FP16/BF16 checkpoint with no original model and no trigger prompts
       (default: MLX affine 4-bit, group 64; MODE affine with BITS 2, 4 or 8; MODE nf4 or fp4 with BITS 4; MODE int8 with BITS 8 and
-      GROUP 0 for row-wise; RUNTIME mlx or torch, defaulting to mlx for affine and torch for nf4/fp4/int8; `none` skips an optional arg).
+      GROUP 0 for row-wise; RUNTIME the mode's, mlx for affine and torch for nf4/fp4/int8, and another stops; `none` skips an optional arg).
       For each 2-D language-model tensor, computes E = Q(W) − W and checks three self-controlled
       signals: spectral sign-coherence rho1 = sigma1(E) / mean_k sigma1(E * sigma_k) against Rademacher sign flips (flagged > 1.10),
       interior quantization cell-boundary clustering boundary_frac_85 (flagged > 0.20; tensors already on the grid with mean_u < 0.05
@@ -87,10 +87,14 @@ def write(out, r):
 
 
 def changed(original, model):
-    """The 2-D tensors present in both with the same dtype and shape whose bytes differ."""
+    """The 2-D tensors present in both whose bytes differ; stops on a 2-D tensor of another dtype or shape."""
     from kestrom_verify.diff import compare, tensors
     a, b = tensors(original)[0], tensors(model)[0]
-    return [n for n in sorted(a) if n in b and a[n][3:] == b[n][3:] and len(a[n][4]) == 2 and compare(a[n], b[n])[0]]
+    both = [n for n in sorted(a) if n in b and 2 in (len(a[n][4]), len(b[n][4]))]
+    for n in both:
+        if a[n][3:] != b[n][3:]:
+            raise SystemExit(f"{model}: {n} is {b[n][3]} {b[n][4]}, in {original} {a[n][3]} {a[n][4]}")
+    return [n for n in both if compare(a[n], b[n])[0]]
 
 
 def array(folder, name):

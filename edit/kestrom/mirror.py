@@ -491,7 +491,8 @@ def _resolve_quantizer_args(bits: Any, group: Any, mode: Any, runtime: Any) -> T
         raise SystemExit(f"mirror supports affine, nf4, fp4 or int8 mode, not {m!r}")
     b = (8 if m == "int8" else DEFAULT_BITS) if bits in (None, "", "none") else int(bits)
     g = (0 if m == "int8" else DEFAULT_GROUP) if group in (None, "", "none") else int(group)
-    rt = ("mlx" if m == "affine" else "torch") if runtime in (None, "", "none") else str(runtime)
+    own = "mlx" if m == "affine" else "torch"
+    rt = own if runtime in (None, "", "none") else str(runtime)
     if m == "affine" and b not in (2, 4, 8):
         raise SystemExit(f"affine mode supports 2, 4 or 8 bits only, not {b}")
     if m in ("nf4", "fp4") and b != 4:
@@ -500,8 +501,8 @@ def _resolve_quantizer_args(bits: Any, group: Any, mode: Any, runtime: Any) -> T
         raise SystemExit(f"int8 mode supports 8 bits only, not {b}")
     if (m != "int8" and g <= 0) or (m == "int8" and g < 0):
         raise SystemExit(f"invalid group size {g} for {m!r}")
-    if rt not in ("mlx", "torch"):
-        raise SystemExit(f"mirror supports mlx or torch runtime, not {rt!r}")
+    if rt != own:
+        raise SystemExit(f"{m} mode runs on {own} only, not {rt!r}")
     return m, b, g, rt
 
 
@@ -513,11 +514,8 @@ def _quantize_numpy_by_mode(wf: np.ndarray, mode: str, bits: int, group: int):
     if mode == "fp4":
         wq, codes, am = fp4_quantize_numpy(wf, group_size=group)
         return wq, codes, am, FP4_LEVELS, None
-    if mode == "int8":
-        wq, codes, sc = int8_quantize_numpy(wf, group_size=group)
-        return wq, codes, sc, None, 254
-    wq, codes, sc, _ = affine_quantize_numpy(wf, bits=bits, group_size=group)
-    return wq, codes, sc, None, None
+    wq, codes, sc = int8_quantize_numpy(wf, group_size=group)
+    return wq, codes, sc, None, 254
 
 
 def _finalize_behavior_mirror(
@@ -712,7 +710,7 @@ def mirror(
         vdiff.tensors(folder)  # stops on a tensor name in two shards, which would keep the scan of one copy only
     tensors_out: Dict[str, Any] = {}
     idx = 0
-    if mode == "affine" and rt == "mlx":
+    if mode == "affine":
         import mlx.core as mx
 
         for f in sorted(folder.glob("*.safetensors")):
@@ -807,7 +805,7 @@ def disarm(model_dir, mirror_file, dst, seed=0, runtime=None):
     seed_map = {name: seed + i for i, name in enumerate(sorted(flagged))}
     replaced: List[str] = []
 
-    if mode == "affine" and rt == "mlx":
+    if mode == "affine":
         import shutil
         import mlx.core as mx
 
@@ -846,12 +844,9 @@ def disarm(model_dir, mirror_file, dst, seed=0, runtime=None):
                 elif mode == "fp4":
                     _, _, absmax = fp4_quantize_numpy(wf, group_size=group)
                     wq_sr = stochastic_round_fp4(wf, absmax, group_size=group, seed=seed_map[name])
-                elif mode == "int8":
+                else:
                     _, _, scales = int8_quantize_numpy(wf, group_size=group)
                     wq_sr = stochastic_round_int8(wf, scales, group_size=group, seed=seed_map[name])
-                else:
-                    _, _, scales, biases = affine_quantize_numpy(wf, bits=bits, group_size=group)
-                    wq_sr = stochastic_round_grid(wf, scales, biases, bits=bits, group_size=group, seed=seed_map[name])
                 a, b = meta["data_offsets"]
                 rows_mm = weights.rows(dst_f, 8 + hn + a, 8 + hn + b, meta["shape"][0], "r+")
                 rows_mm[:] = _encode_safetensors_bytes(wq_sr, meta["dtype"])

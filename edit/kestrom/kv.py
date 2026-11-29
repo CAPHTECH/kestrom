@@ -20,7 +20,8 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
   kestrom kv chat MODEL BANK_DIR [MAX_TOKENS] [MAX_MATCH] [TURNS.json] [OUT.jsonl] [PROBES_OR_ROUTER]
       multi-turn chat session using a compiled KV bank. Every turn evaluates the full turn history (`steps`) through the bank's
       rules so `prev` lines and registers resolve follow-ups without extra model calls. When matched keys are unchanged and the chat
-      template extends the cached tokens as a prefix, the live KV cache is reused incrementally (zero re-prefill of earlier turns); on
+      template extends the cached tokens as a prefix, the live KV cache is reused incrementally (zero re-prefill of earlier turns; a
+      turn nothing matches prefills its whole prompt on a new cache, as plain decoding does); on
       topic switches it swaps in the new cache and re-prefills the conversation; when multiple entries match (up to MAX_MATCH, 3 unless
       given), they are composed via the in-memory LRU cache. With TURNS.json (`["turn1", ...]` or `[{"user": ..., "values": ..., "data": ..., "reset": ...}]`; pass `-` or `none` when passing PROBES_OR_ROUTER interactively),
       writes one JSONL row per turn to OUT.jsonl; without TURNS.json, runs an interactive session (/reset, /status, /quit).
@@ -30,7 +31,8 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
       before deciding whether to inject a cache.
   kestrom kv fit-router MODEL DATA.json OUT.npz [LAYER] [ALPHA]
       fit a 1-forward O(K) scale-normalized dual-Ridge semantic router (`spec`, `single`, and K-class head) from example prompts
-      with optional neutral (`outside`) and multi-topic (`ambiguous`) rejections, for use with `kestrom kv chat` or `kestrom kv multihop`.
+      with optional neutral (`outside`) and multi-topic (`ambiguous`) rejections, for use with `kestrom kv chat` or `kestrom kv multihop`
+      (they stop on a router key the bank has not).
   kestrom kv ingest MODEL CORPUS_PATH OUT_DIR [PREV_DIR] [MODE]
       automatically extract entity/alias triggers and optional key facts from unstructured JSON/JSONL/text documents (MODE:
       `key-facts` [default], `entities`, `atomic`, or zero-LLM `fast`), emit two-tier `hop_expand` `rules.dsl` (units named by the
@@ -39,7 +41,8 @@ When a rules file combines `kv:` with `in NAME: prompt FILE LAYER` conditions, `
       reuse unchanged documents when PREV_DIR is given (same MODE and, except for `fast`, the same model fingerprint), and verify
       zero matches on built-in outside prompts.
   kestrom kv multihop MODEL BANK_DIR PROMPTS.json OUT.jsonl [MAX_TOKENS] [MAX_HOPS] [MAX_ACTIVE] [ROUTER.npz] [INDEX.json] [PROBE_MODE]
-      iterative cross-document KV chaining over a compiled KV bank: unmatched prompts run unchanged through plain greedy decoding
+      iterative cross-document KV chaining over a compiled KV bank (the bank's rules read the prompt's `data`, its values and steps,
+      with the text of the question or the hop, as the kv line does): unmatched prompts run unchanged through plain greedy decoding
       (`events=[]`, bit-identical to MODEL); matched prompts iteratively check sufficiency (using `structured` 3-line
       `Facts -> Answer -> Status` or `fact-first` bulleted probes) and chain newly revealed entries up to MAX_HOPS before decoding
       the final answer without inserting document text into the prompt. Check batch outputs with `kestrom-verify compare events`.
@@ -770,6 +773,9 @@ class KVSession:
         else:
             self._probe = None
         self.ridge_router = ridge_router
+        if ridge_router is not None:
+            from . import kv_multihop
+            kv_multihop.router_entries(ridge_router, self.bank)
         if route_fn is not None:
             self._route = route_fn
         elif self.ridge_router is not None:
@@ -804,7 +810,7 @@ class KVSession:
             turn_ids = _chat_messages_ids(self.tok, [{"role": "user", "content": user_text}], enable_thinking=self.enable_thinking)
             routed_key, route_diag = self._route(turn_ids)
             self.steps.append(step)
-            if routed_key is not None and routed_key in self.entry_by_key:
+            if routed_key is not None:
                 hits = [self.entry_by_key[routed_key]]
             else:
                 hits = []
@@ -825,6 +831,7 @@ class KVSession:
 
         if (
             self.live_cache is not None
+            and target_keys is not None
             and target_keys == self.active_keys
             and self.cached_ids
             and len(full_ids) > len(self.cached_ids)
@@ -845,10 +852,7 @@ class KVSession:
         else:
             prompt_cache = self._make_cache(self.model)
             feed_ids = full_ids
-            if self.cached_ids and self.active_keys is None:
-                cache_action = "rebuild"
-            else:
-                cache_action = "plain" if self.active_keys is None else "switch"
+            cache_action = "plain" if self.active_keys is None else "switch"
 
         toks, finish, held = self._decode(feed_ids, prompt_cache)
         self.live_cache = prompt_cache

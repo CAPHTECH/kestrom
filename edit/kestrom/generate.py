@@ -193,7 +193,8 @@ def decode(model, tok, ids, max_tokens, phrases=(), window=None, think_end=None,
     toks, bans, detail, fired = [], {}, [], set()
     think = (think_start, think_end)
     thinking0 = bool(opening) and answer(tok, ids, think)[0]
-    copies, copy_found, thinking = (loopguard.Copies([]) if window else None), False, True
+    open_ = answer(tok, ids, think, True)[0]  # watched until a </think>, one in the prompt too (a template with thinking off)
+    copies, copy_found, thinking = (loopguard.Copies([]) if window else None), False, open_
     while True:
         p = len(toks)
         rules.restart(len(ids))
@@ -242,7 +243,7 @@ def decode(model, tok, ids, max_tokens, phrases=(), window=None, think_end=None,
             return toks, finish, fired, detail
         del toks[back:]
         if copies is not None and not copy_found:
-            copies, thinking = loopguard.Copies(toks), think_end not in toks
+            copies, thinking = loopguard.Copies(toks), open_ and think_end not in toks
 
 
 def run(model_dir, prompts_file, out, max_tokens=report.MAX_TOKENS, rules_file=None):

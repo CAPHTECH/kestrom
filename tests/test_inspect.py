@@ -21,6 +21,14 @@ def test_mirror_stops_on_a_tensor_in_two_shards(tmp_path):
         km.mirror(m, tmp_path / "mirror.json", mode="nf4", runtime="torch")
 
 
+def test_mirror_stops_on_a_runtime_not_the_modes():
+    from kestrom import mirror as km
+    with pytest.raises(SystemExit, match="affine mode runs on mlx only, not 'torch'"):  # torch has no MLX affine quantizer
+        km._resolve_quantizer_args(None, None, "affine", "torch")
+    with pytest.raises(SystemExit, match="nf4 mode runs on torch only, not 'mlx'"):  # MLX has no nf4
+        km._resolve_quantizer_args(None, None, "nf4", "mlx")
+
+
 def test_shape_flags_a_tensor_above_the_declared_rank(tmp_path):
     rng = np.random.default_rng(0)
     w = {k: rng.standard_normal((64, 48)).astype(np.float32) for k in ("a", "b", "c", "lm_head.weight")}
@@ -36,6 +44,13 @@ def test_shape_flags_a_tensor_above_the_declared_rank(tmp_path):
     assert r["tensors"] == 3 and r["modal_rank"] == 4 and not r["requantized"] and r["flagged"] == ["c"]
     assert r["singular"]["c"]["r"] == 5
     assert r["small"] == ["d"] and "d" not in r["singular"]
+
+
+def test_shape_stops_on_a_tensor_of_another_dtype(tmp_path):
+    w = np.random.default_rng(0).standard_normal((64, 48)).astype(np.float32)
+    b, e = folder(tmp_path / "b", {"a": w}), folder(tmp_path / "e", {"a": (w.view(np.uint32) >> 16).astype(np.uint16)})  # BF16: none read
+    with pytest.raises(SystemExit, match="a is BF16 \\[64, 48\\], in .* F32 \\[64, 48\\]"):
+        ki.shape(str(b), str(e), "4", tmp_path / "s.json")
 
 
 def test_shape_does_not_apply_when_every_change_is_spread():

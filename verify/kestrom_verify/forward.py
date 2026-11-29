@@ -114,5 +114,5 @@ def measure(rt, original, edited, inputs, out, *greedy_files):
              inputs={Path(inputs).name: report.sha(inputs)}, measure=totals, rows=rows)
     if greedy_files:
         r["measure greedy"] = report.unchanged(greedy_files)
-        r["generations"] = {Path(f).name: report.sha(f) for f in greedy_files}
+        r["generations"] = report.hashed(greedy_files)
     report.finish(out, r)

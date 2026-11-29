@@ -299,6 +299,15 @@ def load_router(path: str | Path, model_dir: str | Path | None = None) -> dict:
     }
 
 
+def router_entries(router: dict, bank: dict) -> dict:
+    """The bank's entries by key; stops on a router key the bank has not (a router fitted on another bank)."""
+    entries = {e["key"]: e for e in bank["entries"]}
+    other = sorted(set(router["keys"]) - set(entries))
+    if other:
+        raise SystemExit(f"router keys not in the bank: {other[:6]}")
+    return entries
+
+
 def route_prompt(model, ids: list[int], router: dict, h_fn=None) -> tuple[str | None, dict]:
     """Route `ids` using 1 forward pass and O(K) linear projections."""
     h = np.asarray(
@@ -864,6 +873,7 @@ def _match_and_rank(
     spec_pats: dict,
     broad_pats: dict,
     fallback_bm25: dict,
+    prompt_data: dict,
 ) -> list[tuple[float, dict]]:
     if index_obj is not None:
         hits = []
@@ -876,9 +886,9 @@ def _match_and_rank(
             if matched:
                 hits.append(entry_by_key[did])
     else:
-        data = {"text": query_text}
+        data = dict(prompt_data, text=query_text)  # the prompt's values and steps, as the kv line of kestrom generate reads them
         if "hop_expand" in bank["rules"]["inputs"]:
-            data["values"] = {"hop_expand": int(hop_expand)}
+            data["values"] = {**data.get("values", {}), "hop_expand": int(hop_expand)}
         hits = [
             e
             for e in kv.match_entries(bank, data, max_match=max(1, len(bank["entries"])))
@@ -961,7 +971,7 @@ def run_multihop_prompts(
         _mk_cache = make_prompt_cache
     _route = route_fn if route_fn is not None else (lambda ids: route_prompt(model, ids, router))
 
-    entry_by_key = {e["key"]: e for e in bank["entries"]}
+    entry_by_key = router_entries(router, bank) if router is not None else {e["key"]: e for e in bank["entries"]}
     fallback_bm25 = build_bm25_index(
         [{"doc_id": e["key"], "title": e["key"], "text": e["text"]} for e in bank["entries"]]
     )
@@ -982,7 +992,7 @@ def run_multihop_prompts(
 
         if router is not None:
             routed_key, route_diag = _route(ids)
-            if routed_key is not None and routed_key in entry_by_key:
+            if routed_key is not None:
                 active = [entry_by_key[routed_key]]
             else:
                 rejected_by_router = True
@@ -999,6 +1009,7 @@ def run_multihop_prompts(
                 spec_pats=spec_pats,
                 broad_pats=broad_pats,
                 fallback_bm25=fallback_bm25,
+                prompt_data=x.get("data") or {},
             )
             active = [e for _, e in ranked0[: min(2, int(max_active))]]
 
@@ -1057,6 +1068,7 @@ def run_multihop_prompts(
                 spec_pats=spec_pats,
                 broad_pats=broad_pats,
                 fallback_bm25=fallback_bm25,
+                prompt_data=x.get("data") or {},
             )
             added = []
             if ranked_next:

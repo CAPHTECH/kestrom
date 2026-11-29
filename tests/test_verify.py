@@ -381,3 +381,17 @@ def test_server_refuses_a_body_that_sets_the_greedy_fields():
     from kestrom_verify import server
     with pytest.raises(SystemExit, match="temperature"):
         server.generate("http://127.0.0.1:9", "m", [{"id": "a", "messages": [], "body": {"temperature": 1}}], {}, 4)
+
+
+def test_a_report_with_a_value_not_finite_stops(tmp_path):
+    for x in (float("nan"), float("inf")):  # max over [nan, 1.0] in Python gives 1.0: the report would hide it
+        with pytest.raises(SystemExit, match="not a finite number"):
+            report.finish(tmp_path / "r.json", {"rows": [{"max_abs_top_difference": x}]})
+    assert not (tmp_path / "r.json").exists()
+
+
+def test_hashed_keeps_two_files_of_the_same_name(tmp_path):
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "out.jsonl").write_text("1"), (tmp_path / "b" / "out.jsonl").write_text("2"), (tmp_path / "e.jsonl").write_text("3")
+    h = report.hashed([tmp_path / "a" / "out.jsonl", tmp_path / "b" / "out.jsonl", tmp_path / "e.jsonl"])
+    assert len(h) == 3 and h["e.jsonl"] == report.sha(tmp_path / "e.jsonl") and str(tmp_path / "a" / "out.jsonl") in h

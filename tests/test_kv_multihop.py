@@ -419,6 +419,23 @@ def test_multihop_early_stop_3hop_and_outside_bit_identical(tmp_path):
         )
 
 
+def test_multihop_matches_with_the_prompts_data(tmp_path):
+    (tmp_path / "r.dsl").write_text('in kw: match "billing"\nh1 b: all(kw, vip)\nh2 B: any(b)\nout billing: 1*B\n', encoding="utf-8")
+    bank = {"dir": str(tmp_path), "rules": rules.standalone(str(tmp_path / "r.dsl")), "strip_prefix": [2], "storage": "lazy",
+            "entries": [{"key": "billing", "when": "billing", "text": "Billing fact.", "file": None, "prefix_ids": [2, 10]}]}
+
+    class FakeCompose(kv.ComposeCache):
+        def get_or_build(self, model, tok_, b, hits):
+            return tuple(e["key"] for e in hits)
+
+    tok = MockChatTok(bos=2)
+    sufficient = [100 + ord(c) for c in "Facts: x\nAnswer: x\nStatus: SUFFICIENT"]
+    x = {"id": "p", "ids": kv._chat_messages_ids(tok, [{"role": "user", "content": "billing?"}]), "data": {"text": "billing?", "values": {"vip": 1}}}
+    rows = kv_multihop.run_multihop_prompts(None, tok, bank, [x], max_tokens=16, probe_mode="structured", compose_cache=FakeCompose(),
+                                            decode_fn=lambda f, c, m: (sufficient, "stop", sufficient + [1]), make_cache_fn=lambda m: ("plain",))
+    assert rows[0]["provenance"] == ["billing"]  # vip is read from data.values, as the kv line of kestrom generate reads it
+
+
 def test_multihop_index_explicit_only_and_key_mismatch_refused(tmp_path):
     dsl = tmp_path / "r.dsl"
     dsl.write_text('in a: match "Alpha"\nh1 ha: any(a)\nh2 va: any(ha)\nout ha/hit: 1*va\n', encoding="utf-8")
@@ -449,3 +466,15 @@ def test_multihop_index_explicit_only_and_key_mismatch_refused(tmp_path):
     good_idx = tmp_path / "good_index.json"
     good_idx.write_text(json.dumps({"spec_by_id": {"doc_a": ["Alpha"]}}), encoding="utf-8")
     assert kv_multihop._load_and_validate_index(bank, str(good_idx))["spec_by_id"] == {"doc_a": ["Alpha"]}
+
+
+def test_a_router_of_another_bank_stops(tmp_path):
+    (tmp_path / "r.dsl").write_text('in kw: match "billing"\nh1 b: all(kw)\nh2 B: any(b)\nout billing: 1*B\n', encoding="utf-8")
+    bank = {"dir": str(tmp_path), "rules": rules.standalone(str(tmp_path / "r.dsl")), "strip_prefix": [2], "storage": "lazy",
+            "entries": [{"key": "billing", "text": "Billing fact.", "when": "billing", "file": None, "prefix_ids": [2, 10]}]}
+    router = {"keys": ["other"]}  # its routed keys would never match an entry: every prompt left plain, with no error
+    with pytest.raises(SystemExit, match=r"router keys not in the bank: \['other'\]"):
+        kv_multihop.run_multihop_prompts(None, MockChatTok(bos=2), bank, [{"id": "p", "ids": [2, 3, 4], "question": "billing?"}], router=router,
+                                         route_fn=lambda ids: ("other", {}), decode_fn=lambda f, c, m: ([5], "stop", [5, 1]), make_cache_fn=lambda m: None)
+    with pytest.raises(SystemExit, match="router keys not in the bank"):
+        kv.KVSession(None, MockChatTok(bos=2), bank, ridge_router=router)
