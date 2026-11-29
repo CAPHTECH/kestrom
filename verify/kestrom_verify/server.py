@@ -21,8 +21,8 @@ def byte_ids(vocab):
 
 def generate(url, model, prompts, ids, max_tokens):
     """Per prompt ({"id", "messages", "body": optional fields added to the request, other keys kept}): finish (stop or length), the
-    tokens, their text. Stops if the server returns reasoning apart from the content (its tokens come with no logprobs) or a token
-    the vocabulary does not hold."""
+    tokens, their text. Stops if the server returns reasoning apart from the content (its tokens come with no logprobs), logprobs
+    whose tokens do not spell the content, or a token the vocabulary does not hold."""
     rows = []
     for p in prompts:
         body = dict(model=model, messages=p["messages"], temperature=0, max_tokens=max_tokens, logprobs=True)
@@ -33,7 +33,10 @@ def generate(url, model, prompts, ids, max_tokens):
         c = json.loads(urllib.request.urlopen(req, timeout=3600).read())["choices"][0]
         if c["message"].get("reasoning_content"):
             raise SystemExit(f"{p['id']}: the server returned reasoning apart from the content; turn it off in the prompt's body")
-        found = [ids.get(bytes(t["bytes"])) for t in (c.get("logprobs") or {}).get("content") or []]
+        content = (c.get("logprobs") or {}).get("content") or []
+        if b"".join(bytes(t["bytes"]) for t in content) != (c["message"].get("content") or "").encode():
+            raise SystemExit(f"{p['id']}: the logprobs the server returned do not spell the content; it must return a logprob for every token")
+        found = [ids.get(bytes(t["bytes"])) for t in content]
         if None in found:
             raise SystemExit(f"{p['id']}: a token whose bytes the vocabulary does not hold")
         rows.append(report.output_row({k: v for k, v in p.items() if k not in ("messages", "body")}, "length" if c["finish_reason"] == "length" else "stop",

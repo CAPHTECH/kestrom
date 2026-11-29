@@ -76,7 +76,7 @@ a name in an h1 line: declared by an `in` line, or else read by a probe (by run,
   phrase: TEXT                               once TEXT is complete in the output, the decoding goes back to the token where it starts,
                                              bans that token there and goes on (the Antislop sampler, arXiv 2510.15061; at most 20
                                              times at one position)
-  loopguard: [WINDOW]                        at the first copy in the thinking (the last WINDOW tokens, 512 unless given, made of
+  loopguard: [WINDOW]                        at the first copy in the thinking (the last WINDOW tokens, 512 unless given, at least 16, made of
                                              16-token pieces that all occurred earlier), the decoding goes back to its start and from
                                              there to </think> completes no 16-token piece the output already holds (kestrom.loopguard)
   open [HEAD]: FILE [CLASS] ["TEXT"]         the output opens with a class and a line feed: the class that the rules of FILE (rules of
@@ -125,7 +125,7 @@ import numpy as np
 
 from kestrom_verify import report
 
-from .loopguard import WINDOW
+from .loopguard import K as PIECE, WINDOW
 from .rows import trunk
 
 GAIN, UNITS = 6.0, 32  # a unit is tanh(GAIN·(gate − threshold + 0.5)): about +1 when its gate holds, −1 when it does not
@@ -235,8 +235,8 @@ def declare(body):
                      f"`number REGEX` or `prev UNIT`: {body!r}")
 
 
-def one_line(L, kind, usage, words, name, default):
-    """The one `kind` line of L as its `words` words and a count NAME after them (default where not given; at least 1), or None."""
+def one_line(L, kind, usage, words, name, default, least=1):
+    """The one `kind` line of L as its `words` words and a count NAME after them (default where not given; at least least), or None."""
     found = [(rest, body.split()) for k, rest, body in L if k == kind]
     if len(found) > 1 or found and (found[0][0] or len(found[0][1]) not in (words, words + 1)):
         raise ValueError(f"one {kind} line at most, `{usage}`")
@@ -247,8 +247,8 @@ def one_line(L, kind, usage, words, name, default):
         n = int(p[words]) if len(p) > words else default
     except ValueError:
         raise ValueError(f"the {name} of the {kind} line is a whole number")
-    if n < 1:
-        raise ValueError(f"the {name} of the {kind} line is at least 1")
+    if n < least:
+        raise ValueError(f"the {name} of the {kind} line is at least {least}")
     return (*p[:words], n)
 
 
@@ -290,7 +290,6 @@ def compile_rules(text, units=UNITS):
     bans = [(words(rest), unit(body)) for kind, rest, body in L if kind == "ban"]
     adds = [(rest.split()[0], int(rest.split()[1]), [(unit(u), w) for u, w in terms(body)]) for kind, rest, body in L if kind == "add"]
     phrases = [text_of(body) for kind, _, body in L if kind == "phrase"]
-    loops = [body for kind, _, body in L if kind == "loopguard"]
     opens = [(rest, re.fullmatch(r'([^\s"]+)(?:\s+([^\s"]+))?(?:\s+(".*"))?', body)) for kind, rest, body in L if kind == "open"]
     if len(opens) > 1 or any(len(rest.split()) > 1 or not m for rest, m in opens):
         raise ValueError('one open line at most, `open [HEAD]: FILE [CLASS] ["TEXT"]`')
@@ -299,6 +298,7 @@ def compile_rules(text, units=UNITS):
         raise ValueError("the TEXT of an open line begins with a character that is not white space")
     kvs = one_line(L, "kv", "kv: BANK_DIR [MAX_MATCH]", 1, "MAX_MATCH", 1)
     alus = one_line(L, "alu", "alu: [MIN_DIGITS]", 0, "MIN_DIGITS", 4)
+    loops = one_line(L, "loopguard", "loopguard: [WINDOW]", 0, "WINDOW", WINDOW, PIECE)  # a shorter window would start a copy before the output
     sets = []
     for kind, rest, body in L:
         if kind == "set":
@@ -307,8 +307,8 @@ def compile_rules(text, units=UNITS):
                 raise ValueError(f"a set line is `set REGISTER: (a - 2*b) % c + 1 if unit`: {body!r}")
             names_of(m.group(1))
             sets.append((rest, m.group(1).strip(), unit(m.group(2))))
-    if len(loops) > 1 or any(len(words(rest)) != 1 for kind, rest, _ in L if kind == "out") or any(not b[0] for b in bans) or len(set(tokens)) < len(tokens):
-        raise ValueError("one loopguard line at most; one token per out line, and one out line per token; tokens in a ban line")
+    if any(len(words(rest)) != 1 for kind, rest, _ in L if kind == "out") or any(not b[0] for b in bans) or len(set(tokens)) < len(tokens):
+        raise ValueError("one token per out line, and one out line per token; tokens in a ban line")
     net = {"W1": np.zeros((len(inputs), n), np.float32), "b1": np.zeros(n, np.float32), "W2": np.zeros((n, n), np.float32),
            "b2": np.zeros(n, np.float32), "W3": np.zeros((n, len(tokens)), np.float32), "b3": np.zeros(len(tokens), np.float32)}
     for name, (pairs, t) in h1:
@@ -332,7 +332,7 @@ def compile_rules(text, units=UNITS):
             raise ValueError("the units of an add line read inputs of in lines, and only those")
     used = sorted(set(np.flatnonzero(net["W3"].any(1)).tolist()) | {u for _, _, u in moves} | {u for _, u in bans})
     return dict(inputs=inputs, declared=declared, tokens=tokens, moves=moves, bans=bans, adds=adds, phrases=phrases,
-                window=(int(loops[0]) if loops[0] else WINDOW) if loops else None, used=used, units=h2n, sets=sets, net=net,
+                window=loops[0] if loops else None, used=used, units=h2n, sets=sets, net=net,
                 open=opens[0] if opens else None, kv=kvs, alu=alus[0] if alus else None)
 
 

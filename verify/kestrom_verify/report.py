@@ -131,7 +131,8 @@ def outputs(files):
     """The greedy outputs (JSONL of id, finish and tokens) of the original, the original again and the edited, each as (id, the tokens
     and STOP if it stopped, the row), in the same order of ids."""
     runs = [[(x["id"], x["tokens"] + ([STOP] if x["finish"] == "stop" else []), x) for x in lines(f)] for f in files]
-    assert [i for i, _, _ in runs[0]] == [i for i, _, _ in runs[1]] == [i for i, _, _ in runs[2]], "the outputs are not of the same prompts"
+    if not [i for i, _, _ in runs[0]] == [i for i, _, _ in runs[1]] == [i for i, _, _ in runs[2]]:
+        raise SystemExit("the outputs are not of the same prompts")
     return zip(*runs)
 
 
@@ -164,6 +165,8 @@ def greedy(range_file, files, decode, out, prompts=None):
     if tied != (prompts is not None):
         raise SystemExit("PROMPTS.json goes with a range whose output layer is tied to the embedding, and only with it")
     rows, data = [], list(outputs(files))
+    if events and any(e < 0 for *_, (_, _, y) in data for e in y["events"]):
+        raise SystemExit("an edited output records an event before its first token")
     held = {x["id"] for x in read(prompts) if set(x["ids"]) & changed} if tied else set()
     if tied and {i for (i, _, _), _, _ in data} - {x["id"] for x in read(prompts)}:
         raise SystemExit(f"an output whose prompt is not in {prompts}")

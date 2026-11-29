@@ -47,6 +47,14 @@ def test_diff_resharded_is_unchanged(tmp_path, base):
     assert r["diff"]["tensors changed"] == 0 and r["files"] == {} and r["declared"]["changes"] == 0
 
 
+def test_diff_stops_on_a_tensor_in_two_shards(tmp_path, base):
+    o = folder(tmp_path / "o", base)
+    e = folder(tmp_path / "e", base)
+    write(e / "model-0.safetensors", {"a": base["a"] + 100})  # read first, so model.safetensors would hide it
+    with pytest.raises(SystemExit, match="the tensor a is in"):
+        diff.diff(o, e, {})
+
+
 def test_diff_rows_elements_and_declaration(tmp_path, base):
     o = folder(tmp_path / "o", base)
     m = {k: v.copy() for k, v in base.items()}
@@ -101,6 +109,15 @@ def test_diff_report_twice_the_same_bytes(tmp_path, base):
     diff.main(str(o), str(e), str(tmp_path / "r2.json"))
     assert (tmp_path / "r1.json").read_bytes() == (tmp_path / "r2.json").read_bytes()
     assert "D the changes" not in report.summary(tmp_path / "r1.json")
+
+
+def test_range_stops_on_an_output_layer_file_of_another_size(tmp_path, base):
+    o = folder(tmp_path / "o", base)
+    e = folder(tmp_path / "e", base)
+    with open(e / "model.safetensors", "ab") as f:
+        f.write(b"\0")  # bytes after the last tensor, which a check of the rows alone would not read
+    with pytest.raises(SystemExit, match="of the same size"):
+        weights.diff(o, e)
 
 
 def test_range_finds_rows_and_other_bytes(tmp_path, base):
@@ -247,6 +264,12 @@ def test_compare_events(tmp_path):
     empty = gens(tmp_path / "empty.jsonl", [])
     with pytest.raises(SystemExit):  # no prompts checked nothing
         report.greedy("events", (empty, empty, empty), str, tmp_path / "r3.json")
+    before = gens(tmp_path / "before.jsonl", [([1, 2, 3], []), ([7, 8, 9], [-14])])  # an event before the output would let any output pass
+    with pytest.raises(SystemExit, match="before its first token"):
+        report.greedy("events", (a, a, before), str, tmp_path / "r5.json")
+    fewer = gens(tmp_path / "fewer.jsonl", [([1, 2, 3], [])])  # the outputs of fewer prompts
+    with pytest.raises(SystemExit, match="same prompts"):
+        report.greedy("events", (a, a, fewer), str, tmp_path / "r6.json")
     longer = gens(tmp_path / "longer.jsonl", [([1, 2, 3], []), ([1, 2, 3], [])], finish="length")  # did not stop where the original did
     with pytest.raises(SystemExit):
         report.greedy("events", (a, a, longer), str, tmp_path / "r4.json")
@@ -313,6 +336,22 @@ def test_logits_stops_on_a_quantized_output_layer(tmp_path):
     e = folder(tmp_path / "e", m)
     with pytest.raises(SystemExit, match="several tensors"):
         forward.forced(None, o, e, tmp_path / "inputs.json", tmp_path / "r.json")
+
+
+def test_server_stops_where_the_logprobs_do_not_spell_the_content(monkeypatch):
+    from kestrom_verify import server
+
+    def reply(logprobs):
+        body = json.dumps({"choices": [{"message": {"content": "ab"}, "finish_reason": "stop", "logprobs": logprobs}]}).encode()
+        monkeypatch.setattr(server.urllib.request, "urlopen", lambda *a, **k: type("R", (), {"read": lambda self: body})())
+
+    ids, p = {b"a": 1, b"b": 2}, [{"id": "x", "messages": []}]
+    reply({"content": [{"bytes": [97]}, {"bytes": [98]}]})
+    assert server.generate("http://s", "m", p, ids, 4)[0]["tokens"] == [1, 2]
+    for logprobs in (None, {"content": [{"bytes": [97]}]}):  # none (each output would have no tokens, so any two be the same), or some
+        reply(logprobs)
+        with pytest.raises(SystemExit, match="do not spell the content"):
+            server.generate("http://s", "m", p, ids, 4)
 
 
 def test_server_refuses_a_body_that_sets_the_greedy_fields():
