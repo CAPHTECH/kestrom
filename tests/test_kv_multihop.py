@@ -169,22 +169,22 @@ def test_fit_router_route_prompt_and_verify_chat(tmp_path):
     class DummyModel:
         layers = [object(), object(), object(), object()]
 
-    router = kv_multihop.fit_router_data(
+    router = kv.fit_router_data(
         DummyModel(), tok, data, layer=2, alpha=0.1, fingerprint={"meta": {}, "shards": []}, h_fn=feat
     )
     npz_path = tmp_path / "router.npz"
-    kv_multihop.save_router(npz_path, router)
-    loaded = kv_multihop.load_router(npz_path)
+    kv.save_router(npz_path, router)
+    loaded = kv.load_router(npz_path)
 
     ids_r0 = kv._chat_messages_ids(tok, [{"role": "user", "content": "Mention dawn please."}])
     ids_r1 = kv._chat_messages_ids(tok, [{"role": "user", "content": "Mention twilight please."}])
     ids_amb = kv._chat_messages_ids(tok, [{"role": "user", "content": "Compare alpha and beta now."}])
     ids_out = kv._chat_messages_ids(tok, [{"role": "user", "content": "What is the capital city?"}])
 
-    assert kv_multihop.route_prompt(None, ids_r0, loaded, h_fn=feat)[0] == "r0"
-    assert kv_multihop.route_prompt(None, ids_r1, loaded, h_fn=feat)[0] == "r1"
-    assert kv_multihop.route_prompt(None, ids_amb, loaded, h_fn=feat)[0] is None
-    assert kv_multihop.route_prompt(None, ids_out, loaded, h_fn=feat)[0] is None
+    assert kv.route_prompt(None, ids_r0, loaded, h_fn=feat)[0] == "r0"
+    assert kv.route_prompt(None, ids_r1, loaded, h_fn=feat)[0] == "r1"
+    assert kv.route_prompt(None, ids_amb, loaded, h_fn=feat)[0] is None
+    assert kv.route_prompt(None, ids_out, loaded, h_fn=feat)[0] is None
 
     dsl_path = tmp_path / "r.dsl"
     dsl_path.write_text('in m0: match "r0"\nh1 u0: any(m0)\nh2 v0: any(u0)\nout r0: 1*v0\n', encoding="utf-8")
@@ -217,7 +217,7 @@ def test_fit_router_route_prompt_and_verify_chat(tmp_path):
         decode_fn=lambda feed, cache: ([50, 51] if isinstance(cache, list) and cache and cache[0] == "cache" else [10, 11], "stop", [50, 51, 1]),
         make_cache_fn=lambda m: [],
         ridge_router=loaded,
-        route_fn=lambda ids: kv_multihop.route_prompt(None, ids, loaded, h_fn=feat),
+        route_fn=lambda ids: kv.route_prompt(None, ids, loaded, h_fn=feat),
     )
     assert rep["verdict"] == "PASS"
     assert rep["totals"]["kv_matched_turns"] == 1

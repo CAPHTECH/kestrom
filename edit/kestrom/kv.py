@@ -73,6 +73,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import numpy as np
 from kestrom_verify import report, weights
 
 from . import rules
@@ -721,13 +722,278 @@ def load_prompt_probes(probes_file: str) -> dict:
     return {name: (loaded[path], layer) for name, (_, path, layer) in R["declared"].items()}
 
 
+ROUTER_FORMAT = "kestrom-kv-router-v1"
+
+
+# ---------------------------------------------------------------------------
+# 1-Forward O(K) Dual-Ridge Semantic Router
+# ---------------------------------------------------------------------------
+
+def prompt_mean_h(model, ids: list[int], layer: int) -> np.ndarray:
+    """Extract mean hidden state across all prompt tokens at `layer` in one forward pass."""
+    import mlx.core as mx
+    from . import steer
+
+    out = steer.capture(model, ids)[int(layer)]
+    h = mx.mean(out[0, :len(ids)].astype(mx.float32), axis=0)
+    mx.eval(h)
+    return np.array(h, dtype=np.float32)
+
+
+def fit_ridge_dual(H: np.ndarray, Y: np.ndarray, alpha: float = 0.1) -> tuple[np.ndarray, np.ndarray]:
+    """Scale-normalized dual-form ridge regression returning `(W: (d, C), b: (C,))`."""
+    H = np.asarray(H, dtype=np.float64)
+    Y = np.asarray(Y, dtype=np.float64)
+    if H.ndim != 2 or H.shape[0] < 2:
+        raise SystemExit("fit_ridge_dual requires at least 2 feature vectors")
+    mu = H.mean(axis=0)
+    y_mean = Y.mean(axis=0)
+    Hc = H - mu
+    Yc = Y - y_mean
+    lam = max(1e-8, float(alpha) * float(np.mean(np.sum(Hc * Hc, axis=1))))
+    A = Hc @ Hc.T + lam * np.eye(H.shape[0], dtype=np.float64)
+    W = Hc.T @ np.linalg.solve(A, Yc)
+    b = y_mean - mu @ W
+    return W, b
+
+
+def _apply_wrapper(wrap: str, text: str) -> str:
+    if "{}" in wrap:
+        return wrap.replace("{}", text)
+    if "{text}" in wrap:
+        return wrap.replace("{text}", text)
+    return wrap.format(text)
+
+
+def _prompt_item_ids(tok, item, enable_thinking: bool = False) -> list[int]:
+    if isinstance(item, dict) and isinstance(item.get("ids"), list):
+        return [int(t) for t in item["ids"]]
+    txt = item if isinstance(item, str) else item.get("prompt", item.get("text", item.get("user")))
+    if not isinstance(txt, str) or not txt.strip():
+        raise SystemExit(f"router prompt entry must be a non-empty string or object with prompt/text/ids: {item!r}")
+    return _chat_messages_ids(tok, [{"role": "user", "content": txt}], enable_thinking=enable_thinking)
+
+
+def fit_router_data(
+    model,
+    tok,
+    data: dict,
+    layer="auto",
+    alpha: float = 0.1,
+    fingerprint: dict | None = None,
+    h_fn=None,
+) -> dict:
+    """Fit a 1-forward O(K) dual-Ridge semantic router from loaded `data` using `model` (or `h_fn` in tests)."""
+    classes = data.get("classes")
+    if not isinstance(classes, dict) or len(classes) < 2:
+        raise SystemExit("DATA.json must contain a 'classes' mapping with at least 2 keys")
+    keys = sorted(str(k) for k in classes)
+    wrappers = data.get("wrappers")
+    if wrappers is not None and (not isinstance(wrappers, list) or not all(isinstance(w, str) for w in wrappers)):
+        raise SystemExit("DATA.json 'wrappers' must be a list of template strings")
+
+    layer_str = str(layer).strip().lower()
+    if layer_str == "auto":
+        n_layers = len(getattr(model, "layers", []))
+        if n_layers < 1:
+            raise SystemExit("cannot auto-select layer without model.layers")
+        layer_idx = min(max(0, round(0.62 * n_layers)), n_layers - 1)
+    else:
+        layer_idx = int(layer)
+        n_layers = len(getattr(model, "layers", []))
+        if n_layers > 0 and not (0 <= layer_idx < n_layers):
+            raise SystemExit(f"LAYER {layer_idx} out of bounds for model with {n_layers} layers")
+
+    extract_h = h_fn if h_fn is not None else (lambda ids: prompt_mean_h(model, ids, layer_idx))
+    h_cache = {}
+
+    def get_h(item):
+        ids = _prompt_item_ids(tok, item)
+        key = tuple(ids)
+        if key not in h_cache:
+            h_cache[key] = np.asarray(extract_h(ids), dtype=np.float32)
+        return h_cache[key]
+
+    base_rows = []
+    aug_rows = []
+    for c_idx, k in enumerate(keys):
+        items = classes[k]
+        if not isinstance(items, list) or not items:
+            raise SystemExit(f"DATA.json class {k!r} must be a non-empty list")
+        for it in items:
+            base_rows.append((c_idx, get_h(it)))
+            if wrappers and isinstance(it, str):
+                for w in wrappers:
+                    aug_rows.append((c_idx, get_h(_apply_wrapper(w, it))))
+            else:
+                aug_rows.append((c_idx, get_h(it)))
+
+    H_role = np.stack([h for _, h in aug_rows])
+    Y_role = np.zeros((len(aug_rows), len(keys)), dtype=np.float64)
+    for row_i, (c_idx, _) in enumerate(aug_rows):
+        Y_role[row_i, c_idx] = 1.0
+    role_W, role_b = fit_ridge_dual(H_role, Y_role, alpha=float(alpha))
+
+    H_fire = np.stack([h for _, h in base_rows])
+    neutral_items = data.get("neutral") or data.get("outside") or []
+    ambig_items = data.get("ambiguous") or []
+
+    has_spec = bool(neutral_items)
+    if has_spec:
+        H_neg = np.stack([get_h(it) for it in neutral_items])
+        H_spec = np.concatenate([H_fire, H_neg], axis=0)
+        Y_spec = np.concatenate([
+            np.ones((len(H_fire), 1), dtype=np.float64),
+            -np.ones((len(H_neg), 1), dtype=np.float64),
+        ], axis=0)
+        spec_W, spec_b = fit_ridge_dual(H_spec, Y_spec, alpha=float(alpha))
+    else:
+        spec_W = np.zeros((H_role.shape[1], 1), dtype=np.float64)
+        spec_b = np.zeros((1,), dtype=np.float64)
+
+    has_single = bool(ambig_items)
+    if has_single:
+        H_amb = np.stack([get_h(it) for it in ambig_items])
+        H_single = np.concatenate([H_fire, H_amb], axis=0)
+        Y_single = np.concatenate([
+            np.ones((len(H_fire), 1), dtype=np.float64),
+            -np.ones((len(H_amb), 1), dtype=np.float64),
+        ], axis=0)
+        single_W, single_b = fit_ridge_dual(H_single, Y_single, alpha=float(alpha))
+    else:
+        single_W = np.zeros((H_role.shape[1], 1), dtype=np.float64)
+        single_b = np.zeros((1,), dtype=np.float64)
+
+    return {
+        "format": ROUTER_FORMAT,
+        "layer": int(layer_idx),
+        "alpha": float(alpha),
+        "keys": keys,
+        "role_W": role_W,
+        "role_b": role_b,
+        "has_spec": has_spec,
+        "spec_W": spec_W,
+        "spec_b": spec_b,
+        "has_single": has_single,
+        "single_W": single_W,
+        "single_b": single_b,
+        "fingerprint": fingerprint or {},
+        "unique_forwards": len(h_cache),
+    }
+
+
+def save_router(out_npz: str | Path, router: dict):
+    out_p = Path(out_npz)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        str(out_p),
+        format=np.array(ROUTER_FORMAT),
+        layer=np.int64(router["layer"]),
+        alpha=np.float64(router["alpha"]),
+        keys=np.array(router["keys"], dtype=str),
+        role_W=router["role_W"],
+        role_b=router["role_b"],
+        has_spec=np.int64(1 if router["has_spec"] else 0),
+        spec_W=router["spec_W"],
+        spec_b=router["spec_b"],
+        has_single=np.int64(1 if router["has_single"] else 0),
+        single_W=router["single_W"],
+        single_b=router["single_b"],
+        fingerprint_json=np.array(json.dumps(router.get("fingerprint") or {}, sort_keys=True)),
+    )
+
+
+def load_router(path: str | Path, model_dir: str | Path | None = None) -> dict:
+    """Load a compiled `.npz` Ridge router and optionally verify its model fingerprint."""
+    z = np.load(str(path), allow_pickle=False)
+    fmt = str(z["format"].item()) if "format" in z else None
+    if fmt != ROUTER_FORMAT:
+        raise SystemExit(f"{path}: unsupported router format {fmt!r}")
+    fp = json.loads(str(z["fingerprint_json"].item())) if "fingerprint_json" in z else {}
+    if model_dir is not None and fp:
+        if fp != model_fingerprint(Path(model_dir)):
+            raise SystemExit(f"{path} was fitted for another model than {model_dir} (the model fingerprint differs)")
+    return {
+        "format": fmt,
+        "layer": int(z["layer"].item()),
+        "alpha": float(z["alpha"].item()),
+        "keys": [str(k) for k in z["keys"].tolist()],
+        "role_W": np.asarray(z["role_W"], dtype=np.float64),
+        "role_b": np.asarray(z["role_b"], dtype=np.float64),
+        "has_spec": bool(int(z["has_spec"].item())),
+        "spec_W": np.asarray(z["spec_W"], dtype=np.float64),
+        "spec_b": np.asarray(z["spec_b"], dtype=np.float64),
+        "has_single": bool(int(z["has_single"].item())),
+        "single_W": np.asarray(z["single_W"], dtype=np.float64),
+        "single_b": np.asarray(z["single_b"], dtype=np.float64),
+        "fingerprint": fp,
+    }
+
+
+def router_entries(router: dict, bank: dict) -> dict:
+    """The bank's entries by key; stops on a router key the bank has not (a router fitted on another bank)."""
+    entries = {e["key"]: e for e in bank["entries"]}
+    other = sorted(set(router["keys"]) - set(entries))
+    if other:
+        raise SystemExit(f"router keys not in the bank: {other[:6]}")
+    return entries
+
+
+def route_prompt(model, ids: list[int], router: dict, h_fn=None) -> tuple[str | None, dict]:
+    """Route `ids` using 1 forward pass and O(K) linear projections."""
+    h = np.asarray(
+        h_fn(ids) if h_fn is not None else prompt_mean_h(model, ids, router["layer"]),
+        dtype=np.float64,
+    )
+    spec_ok = True
+    s_spec = None
+    if router["has_spec"]:
+        s_spec = float((h @ router["spec_W"])[0] + router["spec_b"][0])
+        spec_ok = s_spec > 0.0
+
+    single_ok = True
+    s_single = None
+    if router["has_single"]:
+        s_single = float((h @ router["single_W"])[0] + router["single_b"][0])
+        single_ok = s_single > 0.0
+
+    role_scores = h @ router["role_W"] + router["role_b"]
+    winner_idx = int(np.argmax(role_scores))
+    routed_key = router["keys"][winner_idx] if (spec_ok and single_ok) else None
+    diag = {
+        "spec": round(s_spec, 4) if s_spec is not None else None,
+        "spec_fired": spec_ok,
+        "single": round(s_single, 4) if s_single is not None else None,
+        "single_fired": single_ok,
+        "winner": router["keys"][winner_idx],
+        "routed": routed_key,
+    }
+    return routed_key, diag
+
+
+def fit_router(model_dir, data_file, out_npz, layer="auto", alpha=0.1):
+    """CLI handler (`kestrom kv fit-router`): fit a 1-forward O(K) dual-Ridge semantic router."""
+    data = report.read(data_file)
+    if not isinstance(data, dict):
+        raise SystemExit(f"{data_file}: DATA.json must be a JSON object")
+    fp = model_fingerprint(Path(model_dir))
+    from mlx_lm import load
+
+    model, tok = load(str(model_dir))
+    router = fit_router_data(model, tok, data, layer=layer, alpha=float(alpha), fingerprint=fp)
+    save_router(out_npz, router)
+    print(
+        f"router classes={len(router['keys'])} layer={router['layer']} "
+        f"unique_forwards={router['unique_forwards']} out={out_npz}",
+        flush=True,
+    )
+
+
 def _load_probes_or_router(probes_file: str | None, model_dir=None):
     if probes_file is None:
         return None, None
     if str(probes_file).lower().endswith(".npz"):
-        from . import kv_multihop
-
-        return None, kv_multihop.load_router(probes_file, model_dir)
+        return None, load_router(probes_file, model_dir)
     return load_prompt_probes(probes_file), None
 
 
@@ -774,13 +1040,11 @@ class KVSession:
             self._probe = None
         self.ridge_router = ridge_router
         if ridge_router is not None:
-            from . import kv_multihop
-            kv_multihop.router_entries(ridge_router, self.bank)
+            router_entries(ridge_router, self.bank)
         if route_fn is not None:
             self._route = route_fn
         elif self.ridge_router is not None:
-            from . import kv_multihop
-            self._route = lambda ids: kv_multihop.route_prompt(self.model, ids, self.ridge_router)
+            self._route = lambda ids: route_prompt(self.model, ids, self.ridge_router)
         else:
             self._route = None
         self.messages: list[dict] = []

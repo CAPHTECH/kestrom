@@ -63,7 +63,7 @@ import sys
 from kestrom_verify import call
 
 # command: (the module whose docstring is its help, its function or {kind: function}); "module:function" for another module
-COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile", "chat": "chat", "from-table": "from_table", "verify-chat": "verify_chat", "check-template": "check_template", "fit-router": "kv_multihop:fit_router", "ingest": "kv_multihop:ingest", "multihop": "kv_multihop:multihop"}),
+COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile", "chat": "chat", "from-table": "from_table", "verify-chat": "verify_chat", "check-template": "check_template", "fit-router": "fit_router", "ingest": "kv_multihop:ingest", "multihop": "kv_multihop:multihop"}),
             "bridge": ("bridge", {"fit": "fit", "probe": "probe", "map": "map_steer", "rules": "map_rules", "chain": "chain", "diagnose": "diagnose", "anchors": "anchors"}),
             "ifc": ("ifc", {"control": "control", "firewall": "firewall"}),
             "rules": ("rules", {"fit": "fit", "write-mlp": "mlp:write_mlp", "run": "run", "build": "build", "weigh": "weigh"}),

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 
-from kestrom import kv, kv_multihop as kmh
+from kestrom import kv
 
 EVAL_PROMPTS = [
     {
@@ -83,7 +83,7 @@ def _run_plain(model, tok, prompt: str, max_tokens: int) -> dict:
 def _run_routed(model, tok, bank, router, compose_cache, prompt: str, max_tokens: int) -> dict:
     entry_by_key = {e["key"]: e for e in bank["entries"]}
     ids = kv._chat_messages_ids(tok, [{"role": "user", "content": prompt}], enable_thinking=False)
-    routed_key, _ = kmh.route_prompt(model, ids, router)
+    routed_key, _ = kv.route_prompt(model, ids, router)
     if routed_key is None or routed_key not in entry_by_key:
         res = _run_plain(model, tok, prompt, max_tokens)
         res["routed"] = None
@@ -101,7 +101,7 @@ def main(model_dir: str, out_dir: str):
     model, tok = load(model_dir)
     bank_init = kv.load_bank(out / "bank_init", tok)
     bank_upd = kv.load_bank(out / "bank_upd", tok)
-    router = kmh.load_router(out / "router.npz", model_dir=model_dir)
+    router = kv.load_router(out / "router.npz", model_dir=model_dir)
 
     base1, base2, routed_init = [], [], []
     c_init = kv.ComposeCache(maxsize=8)
