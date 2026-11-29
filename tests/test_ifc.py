@@ -293,3 +293,18 @@ def test_torch_backend_contract_without_torch_installed(monkeypatch):
 
     with pytest.raises(SystemExit):
         _load_backend("dummy", "unknown")
+
+
+def test_mlx_backend_takes_the_token_generate_step_takes():
+    mx = pytest.importorskip("mlx.core")
+    from kestrom import ifc
+    rng, found = np.random.default_rng(0), 0
+    for _ in range(200):  # two top logits one bf16 step apart: logsumexp in bf16 can make them equal
+        z = rng.uniform(0, 3, 2000).astype(np.float32)
+        z[5] = float(mx.array([float(rng.uniform(2.5, 4.0))]).astype(mx.bfloat16).astype(mx.float32)[0])
+        z[9] = float(mx.array([float(z[5]) * (1 + 2**-7)]).astype(mx.bfloat16).astype(mx.float32)[0])
+        b = mx.array(z).astype(mx.bfloat16)
+        step = int(mx.argmax(b - mx.logsumexp(b, keepdims=True)).item())
+        found += step != int(np.argmax(np.array(b.astype(mx.float32))))
+        assert int(np.argmax(ifc.mlx_logprobs(b))) == step
+    assert found  # the raw argmax takes another token for some of them
