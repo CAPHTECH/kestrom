@@ -6,7 +6,8 @@ transformers' no_repeat_ngram_size, switched on only then). The answer after </t
 model with no </think> token is watched over its whole output. Before the event the decoding is plain greedy (mlx_lm generate_step,
 as kestrom-verify generate), so the output is the original's up to it: check it with kestrom-verify compare events.
 A loop whose copies differ in every K-gram (a count going up: n^{103}, n^{104}, ...) is not found.
-In the rules language (python -m pydoc kestrom.rules): `loopguard: WINDOW` (512 unless given), with kestrom generate --rules."""
+In the rules language (python -m pydoc kestrom.rules): `loopguard: [WINDOW]` (512 unless given, at least K), with kestrom
+generate --rules."""
 
 K = 16  # the length of the pieces a copy is made of, in tokens
 THINK_END = "</think>"

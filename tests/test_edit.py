@@ -454,6 +454,10 @@ loopguard:
         rules.compile_rules("h1 p: any(st)\nh2 q: any(p)\nadd d.npz 3: 2*q\n")
     with pytest.raises(ValueError):
         rules.compile_rules("steer: x\n")
+    assert rules.compile_rules("loopguard: 16\n")["window"] == 16
+    for bad in ("loopguard: 15\n", "loopguard: 0\n", "loopguard x: 32\n", "loopguard: 32\nloopguard: 64\n"):  # 15: a copy before the output
+        with pytest.raises(ValueError):
+            rules.compile_rules(bad)
     with pytest.raises(ValueError):
         rules.compile_rules('in c: after "a\nh1 a: any(c)\n')
     assert rules.declare("position 0 2") == ("position", 0, 2) and rules.declare("position 5") == ("position", 5, 5)

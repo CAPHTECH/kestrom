@@ -30,13 +30,15 @@ def output_layers(model, edited, file, key, tied):
     import torch
     from safetensors import safe_open
     p = model.get_output_embeddings().weight
-    assert (p is model.get_input_embeddings().weight) == tied, "the model's output layer is tied otherwise than the weights' files"
+    if (p is model.get_input_embeddings().weight) != tied:
+        raise SystemExit("the model's output layer is tied otherwise than the weights' files")
 
     def tensor(f):
         with safe_open(str(f), "pt") as h:
             return h.get_tensor(key).to(p.device)
     W0, W1 = p.data, tensor(Path(edited) / file.name)
-    assert torch.equal(W0.view(torch.uint8), tensor(file).view(torch.uint8)), "the loaded output layer is not the file's"
+    if not torch.equal(W0.view(torch.uint8), tensor(file).view(torch.uint8)):
+        raise SystemExit("the loaded output layer is not the file's")
     return (lambda: setattr(p, "data", W0)), (lambda: setattr(p, "data", W1))
 
 

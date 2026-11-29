@@ -32,7 +32,8 @@ def output_layers(model, edited, file, key, tied):
     from mlx.utils import tree_flatten
     name = next(k for k, _ in tree_flatten(model.parameters()) if k.endswith(weights.NAMES["embedding" if tied else "output"][0]))
     W0, W1 = dict(tree_flatten(model.parameters()))[name], mx.load(str(Path(edited) / file.name))[key]
-    assert mx.array_equal(W0.view(mx.uint8), mx.load(str(file))[key].view(mx.uint8)), "the loaded output layer is not the file's"
+    if not mx.array_equal(W0.view(mx.uint8), mx.load(str(file))[key].view(mx.uint8)):
+        raise SystemExit("the loaded output layer is not the file's")
     return (lambda: model.load_weights([(name, W0)], strict=False)), (lambda: model.load_weights([(name, W1)], strict=False))
 
 

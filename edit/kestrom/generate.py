@@ -5,7 +5,7 @@ original's, so check it with kestrom-verify compare events against two runs of t
   kestrom generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--max-tokens N]
   --rules       the rules: a .dsl file, or a fit of kestrom rules fit when they read probed features
   --max-tokens  the longest output (512 unless given)
-PROMPTS: a JSON list of {"ids": prompt ids, "data" (with an open or kv line: what its rules read), other keys kept}. OUT: per prompt, the keys of the prompt, finish (stop or length),
+PROMPTS: a JSON list of {"ids": prompt ids (more than two), "data" (with an open or kv line: what its rules read), other keys kept}. OUT: per prompt, the keys of the prompt, finish (stop or length),
 the tokens without the stop token, text, events (sorted positions) and detail (each backtrack: kind, phrase or loop, position,
 kept: whether the final output kept the tokens before it; a phrase also string and banned, the token banned, null with gave_up
 when it gave up), with an open line open (the class the answer opens with by that line, null where the rules answered none
@@ -188,7 +188,8 @@ def decode(model, tok, ids, max_tokens, phrases=(), window=None, think_end=None,
     the finish, the positions where an edit acted in the final output, and the backtracks."""
     import mlx.core as mx
     from mlx_lm.generate import generate_step
-    assert len(ids) > 2, "a prompt of more than two tokens (the record of the rules counts the calls after the prompt)"
+    if len(ids) <= 2:
+        raise SystemExit("a prompt of more than two tokens (the record of the rules counts the calls after the prompt)")
     toks, bans, detail, fired = [], {}, [], set()
     think = (think_start, think_end)
     thinking0 = bool(opening) and answer(tok, ids, think)[0]

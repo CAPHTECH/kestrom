@@ -4,7 +4,7 @@ No guarantee on the outputs: a changed tensor inside the network can move the ou
 rows of the output layer bounds the outputs, see rows and forced). This is the check that the delivered model is the original with the
 declared change and nothing else (sparse fine-tuning, a merged adapter, some layers retrained, a row edit).
 Usage: kestrom-verify diff ORIGINAL EDITED REPORT.json [DECLARED.json]
-  ORIGINAL, EDITED: a folder of safetensors (tensors paired by name across the shards) or one GGUF file.
+  ORIGINAL, EDITED: a folder of safetensors (tensors paired by name across the shards; a name in two shards stops it) or one GGUF file.
   DECLARED: {"name": "all" | [[first row, end row], ...]}, a name a tensor or another file of the folder (config.json, ...) or
   "__metadata__" (the safetensors metadata, or every key-value field of a GGUF file: tokenizer, special tokens, ...) or
   "__container__" (the container anomalies of kestrom-verify container, when the edited model's differ from the original's). D is
@@ -33,6 +33,8 @@ def tensors(path):
             n, h = header(f)
             meta[f.name] = h.pop("__metadata__", None)
             for k, v in h.items():
+                if k in out:
+                    raise SystemExit(f"{path}: the tensor {k} is in {out[k][0].name} and in {f.name}")
                 out[k] = (f, 8 + n + v["data_offsets"][0], 8 + n + v["data_offsets"][1], v["dtype"], v["shape"])
         return out, meta
     import gguf
@@ -119,7 +121,7 @@ def diff(original, edited, declared=None):
             changed[name] = {"change": "values", "dtype": a[3], "shape": a[4], "rows": a[4][0] if a[4] else 1,
                              "changed rows": rows, "changed row count": sum(e - s for s, e in rows),
                              "elements": prod(a[4]), "changed elements": elements}
-    weights = {k for f in (fa, fb) for k, p in f.items() if "/" not in k and p.suffix in (".safetensors", ".gguf")}  # read as tensors
+    weights = {k for f in (fa, fb) for k, p in f.items() if k == "" or ("/" not in k and p.suffix == ".safetensors")}  # read as tensors
     others = {n: "added" if n not in ha else "removed" if n not in hb else "changed"
               for n in sorted((set(ha) | set(hb)) - weights) if ha.get(n) != hb.get(n)}
     meta_diff = None

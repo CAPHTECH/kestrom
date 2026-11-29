@@ -143,7 +143,8 @@ def diff(original, edited):
     file, _, _, n, name = output(original)
     spans = parts(original)
     k = next(key for key, p in a.items() if p == file)
-    assert k in b and b[k].stat().st_size == file.stat().st_size, "the edited weights have no file with the output layer of the same size"
+    if k not in b or b[k].stat().st_size != file.stat().st_size:
+        raise SystemExit("the edited weights have no file with the output layer of the same size")
     x, y = (np.memmap(p, np.uint8, "r") for p in (a[k], b[k]))
     same = lambda i, j: all(np.array_equal(x[s:min(j, s + BLOCK)], y[s:min(j, s + BLOCK)]) for s in range(i, j, BLOCK))  # noqa: E731
     changed = np.flatnonzero(np.any([(rows(a[k], s, e, n) != rows(b[k], s, e, n)).any(1) for s, e in spans], 0)).tolist()

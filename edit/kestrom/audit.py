@@ -7,7 +7,8 @@ audit.json, audit.html, and audit.sarif (no timestamps; rebuilds byte for byte).
       audit.html, and audit.sarif into OUT_DIR.
       Exits 0 on PASS (BASE_DIR + DECLARED.json checked with no outside changes, clean container, and a mirror scan
       with no flags) or NO_FINDINGS (no flags, but no declaration checked or, for a GGUF file, mirror SKIPPED), 1 on FLAGGED.
-      Refuses an OUT_DIR inside MODEL_DIR or BASE_DIR, and a safetensors folder of which mirror scans no tensor."""
+      Refuses an OUT_DIR inside MODEL_DIR or BASE_DIR, a safetensors folder of which mirror scans no tensor, and a tensor name in two
+      shards (diff and mirror stop on it)."""
 import html
 import json
 from pathlib import Path

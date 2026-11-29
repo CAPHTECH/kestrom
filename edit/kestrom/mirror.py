@@ -699,6 +699,7 @@ def mirror(
     runtime=None,
 ):
     """Run `kestrom inspect mirror` on a single checkpoint with no original model and no trigger."""
+    from kestrom_verify import diff as vdiff
     from kestrom_verify import report, weights
 
     from .inspect import write
@@ -707,6 +708,8 @@ def mirror(
     P = None if prompts in (None, "", "none") else [p["ids"] for p in report.read(prompts)]
 
     folder = Path(model_dir)
+    if folder.is_dir():
+        vdiff.tensors(folder)  # stops on a tensor name in two shards, which would keep the scan of one copy only
     tensors_out: Dict[str, Any] = {}
     idx = 0
     if mode == "affine" and rt == "mlx":

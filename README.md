@@ -41,7 +41,7 @@ Determinism (U0: the original model gives the same logits and the same greedy ou
 and `measure`, which run the original twice, and by `compare`, on the two outputs of the original you give it. If U0 fails, G1 and
 G2 in that report mean nothing. `range` and `diff` read only bytes. `compare` checks the output files you give it: write them
 yourself, running the original twice. For decode-time edits it checks the output against the events the decoding records, not that
-a loop or a condition was really there.
+a loop or a condition was really there; an event before the first output token stops it.
 
 ## The editing tools
 
