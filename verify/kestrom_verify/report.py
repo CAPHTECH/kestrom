@@ -88,7 +88,29 @@ def container_checks(r):
     return [check("C container integrity (no trailing bytes or layout anomalies)", c["files_clean"], c["files_scanned"])]
 
 
-CHECKS = {"weights": weight_checks, "declared": declared_checks, "container": container_checks, "forced": forced_checks, "greedy": greedy_checks, "measure": measure_checks}  # by a key of the report
+def depth_bypass_checks(r):
+    d = r["depth_bypass"]
+    out = [
+        check("U0 greedy, the original twice the same", d["original twice the same"], d["prompts"]),
+        check("G2 greedy, the same output or the first difference in the range", d["same or first difference in the range"], d["prompts"]),
+        check("B1 outside prompts exact T=1 bypass (events empty and greedy identical)", d["outside_exact"], d["outside_prompts"]),
+    ]
+    if d.get("logit_checks_present"):
+        out.append(check("B1_logit outside, non-firing, and pre-event logits bit-exact (0.0)", d["logit_exact"], d["logit_required"]))
+    return out
+
+
+def depth_speculative_checks(r):
+    d = r["depth_speculative"]
+    return [
+        check("U0 greedy, the full-depth output twice the same", d["full twice the same"], d["prompts"]),
+        check("S1 greedy, self-speculative output bit-identical to full-depth", d["speculative exact"], d["prompts"]),
+    ]
+
+
+CHECKS = {"weights": weight_checks, "declared": declared_checks, "container": container_checks, "forced": forced_checks,
+          "greedy": greedy_checks, "measure": measure_checks, "depth_bypass": depth_bypass_checks,
+          "depth_speculative": depth_speculative_checks}  # by a key of the report
 NO_GUARANTEE = "no guarantee: the range is the whole model (measured only)"
 
 
@@ -120,13 +142,14 @@ def summary(path):
     out += [f"| {'PASS' if ok else 'FAIL'} | {name} | {n} / {of} |" for name, n, of, ok in verdict(r)]
     if "measure" in r:
         out += ["", f"**{NO_GUARANTEE}**"]
-    parts = ("forced", "greedy", "weights", "measure", "measure greedy", "diff", "declared", "container")
+    parts = ("forced", "greedy", "weights", "measure", "measure greedy", "diff", "declared", "container",
+             "depth_bypass", "depth_scaling", "depth_speculative", "monotonicity_flags")
     for key in parts:
         if key in r:
             out += ["", f"## {key}", ""] + [f"- {k}: {len(v) if isinstance(v, list) or k == 'chat_templates' else v}" for k, v in r[key].items()]
     out += ["", "## Inputs", ""]
     for key, v in r.items():
-        if key not in parts + ("rows", "tensors", "container_anomalies"):
+        if key not in parts + ("rows", "tensors", "container_anomalies", "depth_rows"):
             out += [f"- {key} / {k}: {x}" for k, x in v.items()] if isinstance(v, dict) else [f"- {key}: {v}"]
     return "\n".join(out) + "\n"
 
