@@ -32,3 +32,4 @@ jobs:
           PY
           kestrom-verify container "$TMP/model" "$TMP/container.json"
           kestrom audit "$TMP/model" "$TMP/audit" none none nf4 4 64 torch
+          kestrom audit "$TMP/model" "$TMP/audit_base" "$TMP/model" none nf4 4 64 torch
