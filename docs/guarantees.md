@@ -7,8 +7,9 @@ is written either way). These stop with no report: `logits` when W fails or the 
 otherwise, or other bytes); `compare` when its range report did not pass, PROMPTS.json does not fit the range or the outputs, or an
 edited output records an event before its first token; `compare` and `measure` when the outputs are not of the same prompts; `range`
 and `logits` when the edited weights have no output layer file of the same size; `diff` when a tensor name is in two shards, `range`
-and `logits` when one is in two shards of ORIGINAL; any of
-them when a value of the report is not a finite number (a NaN or an infinity, as from a NaN logit). A check
+and `logits` when one is in two shards of ORIGINAL; `depth` when an input does not fit (a duplicate or unknown prompt id, an invalid
+`finish`, `tokens` or `events`, a depth `T` not above the one before it, a missing depth file or score, invalid acceptance
+fields); any of them when a value of the report is not a finite number (a NaN or an infinity, as from a NaN logit). A check
 passes when the count equals the total and the total is not zero (a check over no sequences checked nothing); D over no changes
 passes.
 
@@ -19,13 +20,15 @@ passes.
 | W | `weights` | Every file under the folder, nested ones too, paired by its path, is byte-identical to the original's except the changed rows of the output layer; a file on one side only fails. The rows are read from the bytes; `files not equal` names the others |
 | U0 (teacher forcing) | `forced`, `measure` | The original model, run twice, gives exactly the same logits, bit for bit (the machine is deterministic) |
 | G1 (teacher forcing) | `forced` | At every position, every logit of an unchanged row of the output layer equals the original's, bit for bit. Tied to the embedding: only sequences with no changed id |
-| U0 (greedy) | `greedy`, `measure greedy` | The original model, run twice, gives the same greedy output |
+| U0 (greedy) | `greedy`, `measure greedy`, `depth_bypass`, `depth_speculative` | The original model, run twice, gives the same greedy output (`depth_bypass`: and BASE2's recorded `max_abs_logit_diff`, where it has one, is `0.0`) |
 | G2 (greedy, rows) | `greedy` | The edited output is the original's, or first differs where the original's or the edited token is a changed row. An output that stopped ends with its stop, so stopping against going on is a difference. Tied to the embedding: only prompts with no changed id, and a difference after a changed id both outputs share is also in the range |
-| G2 (greedy, events) | `greedy` (range `events`) | The edited output is the original's, or first differs at or after the first event the edited output records |
+| G2 (greedy, events) | `greedy` (range `events`), `depth_bypass` | The edited output is the original's, or first differs at or after the first event the edited output records |
 | D | `declared` | Every changed tensor, row, metadata field and file, and a change in the container anomalies, is inside the declaration |
 | C | `container` | Every scanned safetensors shard or GGUF file has no unreferenced trailing bytes, non-zero padding, or layout anomalies |
+| B1 / B1_logit | `depth_bypass` | Every prompt in `OUTSIDE_IDS.json` has `events == []` and greedy output identical to `BASE1`; when any LOOPED row records a logit diff, every outside and non-firing row records `max_abs_logit_diff` and every `min(events) > 0` row `pre_event_max_abs_logit_diff`, each strictly `0.0` (the numbers the looped run wrote; the checker computes no logits) |
+| S1 | `depth_speculative` | Every self-speculative or early-exit greedy output is bit-identical (`tokens` + `finish`) to the full-depth reference `FULL1` |
 
-If U0 fails, G1 and G2 in that report mean nothing. W and D read only bytes; `range` and `diff` run no model and check no U0.
+If U0 fails, G1 and G2 (B1, B1_logit and S1 for `depth`) in that report mean nothing. W and D read only bytes; `range` and `diff` run no model and check no U0.
 
 `compare` checks the output files it is given; it does not tie a file to the model and settings that wrote it. Write the outputs
 yourself, running the original twice: the original files given twice are not a second run. Its range must be a `range` (or
@@ -107,6 +110,7 @@ proof that the model is clean (`python -m pydoc kestrom.inspect`, `kestrom.mirro
 - That a direction, prompt condition, binary donor sensor (`kestrom bridge probe`), or fitted rules probe (`kestrom bridge map` / `kestrom bridge rules`) transferred via `kestrom bridge` preserves behavioral accuracy on unseen tasks or thresholds (only that prompts or positions before the first recorded event match the original model via `kestrom-verify compare events`). Zero-forward closed-form thresholds and probe scales can drift under cross-family or encoder-to-decoder residual offsets or variance shrinkage: passing unlabeled `CALIB_PROMPTS` (`bridge map`) sets condition thresholds to their donor threshold quantile (median when no `quantile` is stored), and passing unlabeled `CALIB_DOCS` (`bridge rules`) matches per-probe token-stream mean and standard deviation. `kestrom bridge` accepts `RUNTIME` = `mlx` (default) or `torch` (PyTorch/CUDA/MPS/CPU; run end-to-end on macOS MPS only: the NumPy-only CI does not run it, and it is not yet run on Linux/CUDA; it refuses a causal LM's last layer, whose transformers hidden state is after the final norm), bundles a 1,000-prompt EN/JA anchor set (`builtin`, exportable via `bridge anchors`), prints automatic warnings on narrow anchors, low subspace retention, or drifted calibration, and provides `bridge diagnose` to measure calibration-vs-production distribution shift (a `status: "OK"` diagnostic is a heuristic check, not a formal accuracy guarantee). Transferring `kestrom rules fit ... LAYER` with `bridge rules` requires fitting on a decoder layer present in `BRIDGE.npz` (mid-late layers transfer coarse token-region semantics such as language or code spans well, whereas fine next-token syntax features such as sentence boundaries can degrade across model families), and any `out`, `move`, or `ban` tokens named in the rules must each be single tokens in the recipient tokenizer. `bridge rules` checks only the shape of a steer file named by an `in ... prompt` or `add` line (the recipient's layers by width, as a `bridge map` output has), so between two models of the same shape it cannot tell a donor file from a mapped one. `compare events` checks bit-identity up to the first recorded event, not that a probe's classification was accurate.
 - Anything about `kestrom rules run`, `kestrom rules build` and `kestrom rules weigh`: they edit no model and have no tier. They show the rules' answers on
   the inputs given.
+- With `kestrom-verify depth`: `depth bypass` audits output and recorded logit agreement against `OUTSIDE_IDS.json` and `events`, not the internal loop implementation of the external model; `depth scaling` is a measurement report (not a pass/fail gate) whose scores come from `SCORES.json` or inline `right` flags.
 - With `kestrom ifc`: that the prompt split between `ids` and `clean_ids` or the choice of control/data keys is right. Strict prefix
   non-interference (G2 against clean Track B) covers tokens before the first `DATA` position only: if a `CONTROL` key appears after a
   `DATA` key without `ISOLATE_B`, Track B sees the generated `DATA` tokens (an indirect channel); `ISOLATE_B` is tested in unit tests
@@ -132,6 +136,9 @@ proof that the model is clean (`python -m pydoc kestrom.inspect`, `kestrom.mirro
 | `measure RUNTIME ORIGINAL EDITED INPUTS.json REPORT.json [ORIGINAL.jsonl ORIGINAL2.jsonl EDITED.jsonl]` | Tier 3 counts and U0 | the runtime's |
 | `diff ORIGINAL EDITED REPORT.json [DECLARED.json]` | Tier 2: every tensor, changed metadata keys, container anomalies, and D | numpy; gguf for GGUF |
 | `container MODEL REPORT.json` | Tier 2: container integrity (trailing bytes, inter-tensor gaps / non-zero padding, layout anomalies; C) and `chat_template` extraction | — (gguf for GGUF) |
+| `depth bypass BASE1.jsonl BASE2.jsonl LOOPED.jsonl OUTSIDE_IDS.json TOKENIZER REPORT.json` | Tier 1 bypass audit for looped models: U0, G2, B1 (and B1_logit when logit diffs are recorded). `OUTSIDE_IDS.json`: a list of prompt ids. `TOKENIZER`: HF folder or `none`, for the printed excerpts only | — (transformers for HF folder) |
+| `depth scaling BASE.jsonl DEPTH_SPEC.json SCORES.json REPORT.json` | Depth-by-depth `+gain/-regress`, `neg_transfer_rate`, cutoff-free net gain separation, optional loop telemetry, and `monotonicity_flags` (measured only). `DEPTH_SPEC.json`: `[{"label", "T", "path"}]`, `T` increasing from the base's 1, `path` relative to the spec's folder. `SCORES.json`: `{}` (or `{"source": "inline"}`) to read a boolean `right` from every row, else `{prompt id: {"base_right", "by_label": {label: bool}, "cls"}}`. A prompt of `cls` `outside` is not scored (with SCORES.json: unless its entry has a boolean `base_right`) | — |
+| `depth speculative FULL1.jsonl FULL2.jsonl SPECULATIVE.jsonl TOKENIZER REPORT.json` | Self-speculative / early-exit exact match audit against full-depth greedy outputs (U0 and S1), plus the acceptance rate (`acceptance_rate` in [0, 1], or integer `accepted_tokens` / `draft_tokens`, on every row one way) when recorded. `TOKENIZER` as for `bypass` | — (transformers for HF folder) |
 | `summary REPORT.json` | The report in markdown | — |
 
 RUNTIME is `mlx` (MLX on Apple Silicon: mlx, mlx-lm; `pip install ./verify[mlx]`) or `torch` (PyTorch with transformers, on CUDA,

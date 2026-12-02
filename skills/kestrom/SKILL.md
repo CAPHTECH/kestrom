@@ -18,9 +18,9 @@ Other `kestrom` commands that run or quantize a model use MLX on Apple Silicon (
 
 | Tier | Edits | Checks | What you may say |
 |---|---|---|---|
-| 1. Outputs | `kestrom rows` (rows of the output layer), `kestrom generate --rules` (decoding-time edits, `open` and `kv` lines), `kestrom ifc` (twin-track non-interference) | `range` (W), `logits` (U0, G1), `compare` (U0, G2) | Greedy output is the original's (or reference track's) until the range is reached; for a row edit, every logit of an unchanged row is bit-identical (with a tied output layer: on inputs that hold no changed id) |
+| 1. Outputs | `kestrom rows` (rows of the output layer), `kestrom generate --rules` (decoding-time edits, `open` and `kv` lines), `kestrom ifc` (twin-track non-interference) | `range` (W), `logits` (U0, G1), `compare` (U0, G2); for a looped model made elsewhere, `depth bypass` (U0, G2, B1) and `depth speculative` (U0, S1) | Greedy output is the original's (or reference track's) until the range is reached; for a row edit, every logit of an unchanged row is bit-identical (with a tied output layer: on inputs that hold no changed id) |
 | 2. Weights | `kestrom edit ...`, `kestrom rules write-mlp`, `kestrom trigger` | `diff` with a declaration (D) | Only the declared tensors / rows changed. Nothing about outputs; `measure` counts how much they moved |
-| 3. Measured only | `kestrom merge`, `kestrom train sft-data`, any fine-tune or quantization made elsewhere | `measure`; `diff` (it pairs tensors by name: a folder quantized by `mlx_lm convert` packs and, for Qwen3.5, renames them, so it shows little beyond that); `kestrom inspect` (evidence to read) | Counts only. No guarantee |
+| 3. Measured only | `kestrom merge`, `kestrom train sft-data`, any fine-tune or quantization made elsewhere | `measure`; `depth scaling` (gains and regressions by loop depth); `diff` (it pairs tensors by name: a folder quantized by `mlx_lm convert` packs and, for Qwen3.5, renames them, so it shows little beyond that); `kestrom inspect` (evidence to read) | Counts only. No guarantee |
 
 Never state a guarantee no check computed. If U0 fails, G1 and G2 in that report mean nothing. Whether the range is *right*
 (whether a token should be banned, whether a condition fires on the right prompts) is never checked.

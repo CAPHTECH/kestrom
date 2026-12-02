@@ -4,7 +4,9 @@ one fails. These stop with no report: logits when W fails or the output layer it
 bytes); compare when its range report did not pass, PROMPTS.json does not fit the range or the outputs, or an edited output records
 an event before its first token; compare and measure when the outputs are not of the same prompts; range and logits when the edited
 weights have no output layer file of the same size; diff when a tensor name is in two shards, range and logits when one is in two
-shards of ORIGINAL; any of them when a value of the report is not a finite number (a NaN or an infinity, as from a NaN logit).
+shards of ORIGINAL; depth when an input does not fit (a duplicate or unknown prompt id, an invalid finish, tokens or events,
+a depth T not above the one before it, a missing depth file or score, invalid acceptance fields); any of them when a value
+of the report is not a finite number (a NaN or an infinity, as from a NaN logit).
   range ORIGINAL EDITED REPORT.json                        the range of a row edit, read from the bytes: the changed rows of the
                                                            output layer, and every other byte the same (W). Folders of
                                                            safetensors, or GGUF files. With no output layer tensor, the output
@@ -36,6 +38,15 @@ shards of ORIGINAL; any of them when a value of the report is not a finite numbe
                                                            change lies inside it (D). No guarantee on the outputs
   container MODEL REPORT.json                              container integrity (trailing bytes, layout anomalies) and chat_template
                                                            extraction for a safetensors folder or GGUF file (C)
+  depth bypass BASE1.jsonl BASE2.jsonl LOOPED.jsonl OUTSIDE_IDS.json TOKENIZER REPORT.json
+                                                           Tier-1 T=1 bypass audit for looped models: U0, G2, B1 (and B1_logit when
+                                                           logit diffs are recorded). TOKENIZER: HF folder or "none"
+  depth scaling BASE.jsonl DEPTH_SPEC.json SCORES.json REPORT.json
+                                                           depth-by-depth +gain/-regress, neg_transfer_rate, cutoff-free separation,
+                                                           telemetry, and monotonicity flags (measured only)
+  depth speculative FULL1.jsonl FULL2.jsonl SPECULATIVE.jsonl TOKENIZER REPORT.json
+                                                           self-speculative / early-exit exact match audit against full-depth greedy
+                                                           outputs: U0 and S1. TOKENIZER: HF folder or "none"
   summary REPORT.json                                      the report in markdown
 RUNTIME: mlx (MLX, Apple Silicon) or torch (PyTorch with transformers: CUDA, else MPS, else the CPU), on a folder of safetensors.
 Compare the original and the edited model on the same runtime and machine."""
@@ -83,8 +94,16 @@ def container(*args):
     call(c.main, args, __doc__)
 
 
+def depth(kind, *args):
+    from . import depth as d
+    sub = {"bypass": d.bypass_cli, "scaling": d.scaling, "speculative": d.speculative_cli}
+    if kind not in sub:
+        raise SystemExit(__doc__)
+    call(sub[kind], args, __doc__)
+
+
 COMMANDS = {"range": lambda a, b, out: report.finish(out, weights.diff(a, b)), "logits": logits, "generate": generate, "compare": compare,
-            "measure": measure, "diff": diff, "container": container, "summary": lambda path: print(report.summary(path), end="")}
+            "measure": measure, "diff": diff, "container": container, "depth": depth, "summary": lambda path: print(report.summary(path), end="")}
 
 
 def main():
