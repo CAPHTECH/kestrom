@@ -2,9 +2,16 @@
 fires, directions added to layers where a condition on the prompt or the output holds, listed phrases backed out of, a loop in the
 thinking stopped, the answer opened with the class that rules of their own answer for the prompt (and the thinking with a text that holds it). Every output records its events, the positions where an edit acted; before the first one the decoding is the
 original's, so check it with kestrom-verify compare events against two runs of the unchanged model (kestrom-verify generate mlx).
-  kestrom generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--max-tokens N]
-  --rules       the rules: a .dsl file, or a fit of kestrom rules fit when they read probed features
-  --max-tokens  the longest output (512 unless given)
+  kestrom generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--rdepth RDEPTH.npz] [--max-tokens N]
+  --rules          the rules: a .dsl file, or a fit of kestrom rules fit when they read probed features
+  --rdepth         Experimental: kestrom-rdepth-v1 .npz map from `kestrom rdepth fit` (KV-shared models only; Tier 1)
+  --rdepth-mode    loopcd (default) or procrustes
+  --rdepth-loops   loop passes T (default 2; T>2 warns of saturation and is capped at 4)
+  --rdepth-tau     Stage-2 confidence threshold for T=1 bypass (default 0.98)
+  --rdepth-alpha   anchored feedback mix weight (default 0.25)
+  --rdepth-beta    LoopCD contrast weight (default 0.5)
+  --rdepth-gate    Stage-1 gate: auto (default), thinking, or always
+  --max-tokens     the longest output (512 unless given)
 PROMPTS: a JSON list of {"ids": prompt ids (more than two), "data" (with an open or kv line: what its rules read), other keys kept}. OUT: per prompt, the keys of the prompt, finish (stop or length),
 the tokens without the stop token, text, events (sorted positions) and detail (each backtrack: kind, phrase or loop, position,
 kept: whether the final output kept the tokens before it; a phrase also string and banned, the token banned, null with gave_up
@@ -20,7 +27,7 @@ import numpy as np
 
 from kestrom_verify import report
 
-from . import kv, loopguard, rules
+from . import kv, loopguard, rdepth, rules
 
 MAX_PER_POSITION = 20  # backtracks for a phrase at one position before giving up there
 INLINE_ALU_RE = re.compile(r"(?<![0-9A-Za-z_.,])(\d{1,3}(?:,\d{3})+|\d+)\s*([+\-*×])\s*(\d{1,3}(?:,\d{3})+|\d+)\s*=( ?)\Z")
@@ -85,7 +92,7 @@ def answer(tok, toks, think, thinking=False, part=()):
     return thinking, part
 
 
-def processors(toks, ban, copy_found, tok=None, opening=None, spelled=None, think=(None, None), thinking=False, alu=None, alu_fires=None):
+def processors(toks, ban, copy_found, tok=None, opening=None, spelled=None, think=(None, None), thinking=False, alu=None, alu_fires=None, alu_state=None):
     """The logits processors of one restart at position len(toks): ban (phrases) at its first step only; after a loop was found,
     no 16-token piece the output already holds until </think>; with an opening (an open line: its characters, those of every
     class the answer may open with, and those the thinking opens with or None), its characters while the answer (see answer;
@@ -154,6 +161,8 @@ def processors(toks, ban, copy_found, tok=None, opening=None, spelled=None, thin
         out.append(open_)
     if alu is not None:
         alu_seen, alu_pending, alu_called = list(toks), [], []
+        if alu_state is not None:
+            alu_state["pending"] = alu_pending
 
         def alu_(tokens, logits):  # after the others: a token they ban is not taken, and the firing is given up
             if alu_called:
@@ -251,7 +260,20 @@ def decode(model, tok, ids, max_tokens, phrases=(), window=None, think_end=None,
             copies, thinking = loopguard.Copies(toks), thinks(toks, think, open_)
 
 
-def run(model_dir, prompts_file, out, max_tokens=report.MAX_TOKENS, rules_file=None):
+def run(
+    model_dir,
+    prompts_file,
+    out,
+    max_tokens=report.MAX_TOKENS,
+    rules_file=None,
+    rdepth_file=None,
+    rdepth_mode=rdepth.DEFAULT_MODE,
+    rdepth_loops=rdepth.DEFAULT_LOOPS,
+    rdepth_tau=rdepth.DEFAULT_TAU,
+    rdepth_alpha=rdepth.DEFAULT_ALPHA,
+    rdepth_beta=rdepth.DEFAULT_BETA,
+    rdepth_gate=rdepth.DEFAULT_GATE,
+):
     from mlx_lm import load
     model, tok = load(str(model_dir))
     rules.SIDE.clear()
@@ -259,6 +281,22 @@ def run(model_dir, prompts_file, out, max_tokens=report.MAX_TOKENS, rules_file=N
         rules.SIDE.update(rules.load(rules_file, tok))
         if rules.SIDE["kv"]:
             kv.check_model(rules.SIDE["kv"][0], model_dir)
+    rdepth_cfg = None
+    if rdepth_file:
+        if rules_file:
+            rdepth.check_rules_compatibility(rules.SIDE)
+        rdepth_cfg = rdepth.build_config(
+            rdepth_file,
+            model_dir=model_dir,
+            model=model,
+            mode=rdepth_mode,
+            loops=rdepth_loops,
+            tau=rdepth_tau,
+            alpha=rdepth_alpha,
+            beta=rdepth_beta,
+            gate=rdepth_gate,
+        )
+    if rules_file and rdepth_cfg is None:
         rules.attach(model)
     compose_cache = kv.ComposeCache() if rules.SIDE.get("kv") else None
     think_end = tok.convert_tokens_to_ids(loopguard.THINK_END) if loopguard.THINK_END in tok.get_vocab() else None
@@ -277,7 +315,16 @@ def run(model_dir, prompts_file, out, max_tokens=report.MAX_TOKENS, rules_file=N
             else:
                 kv_key, feed_ids, cache_fn = None, x["ids"], None
             alu_fires = [] if rules.SIDE.get("alu") is not None else None
-            toks, finish, fired, detail = decode(model, tok, feed_ids, int(max_tokens), rules.SIDE.get("phrases", ()), rules.SIDE.get("window"), think_end, opening, think_start, cache_fn, rules.SIDE.get("alu"), alu_fires)
+            rdepth_meta = None
+            if rdepth_cfg is not None:
+                prompt_text = tok.decode(x["ids"])
+                toks, finish, fired, detail, rdepth_meta = rdepth.decode_rdepth(
+                    model, tok, feed_ids, int(max_tokens), rdepth_cfg, prompt_text,
+                    rules.SIDE.get("phrases", ()), rules.SIDE.get("window"), think_end,
+                    opening, think_start, cache_fn, rules.SIDE.get("alu"), alu_fires,
+                )
+            else:
+                toks, finish, fired, detail = decode(model, tok, feed_ids, int(max_tokens), rules.SIDE.get("phrases", ()), rules.SIDE.get("window"), think_end, opening, think_start, cache_fn, rules.SIDE.get("alu"), alu_fires)
             for e in detail:
                 e["kept"] = toks[:e["position"]] == e.pop("prefix")
             events = sorted(fired | {e["position"] for e in detail})
@@ -289,6 +336,8 @@ def run(model_dir, prompts_file, out, max_tokens=report.MAX_TOKENS, rules_file=N
                 row["kv"] = kv_key
             if rules.SIDE.get("alu") is not None:
                 row["alu"] = [{k: v for k, v in e.items() if k != "length"} for e in alu_fires]
+            if rdepth_meta is not None:
+                row["rdepth"] = rdepth_meta
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
             print(x["id"], finish, len(toks), "events", len(events), flush=True)
@@ -299,5 +348,17 @@ def main(*argv):
     a.add_argument("model"), a.add_argument("prompts"), a.add_argument("out")
     a.add_argument("--max-tokens", type=int, default=report.MAX_TOKENS)
     a.add_argument("--rules")
+    a.add_argument("--rdepth", default=None)
+    a.add_argument("--rdepth-mode", choices=rdepth.MODES, default=rdepth.DEFAULT_MODE)
+    a.add_argument("--rdepth-loops", type=int, default=rdepth.DEFAULT_LOOPS)
+    a.add_argument("--rdepth-tau", type=float, default=rdepth.DEFAULT_TAU)
+    a.add_argument("--rdepth-alpha", type=float, default=rdepth.DEFAULT_ALPHA)
+    a.add_argument("--rdepth-beta", type=float, default=rdepth.DEFAULT_BETA)
+    a.add_argument("--rdepth-gate", choices=rdepth.GATES, default=rdepth.DEFAULT_GATE)
     o = a.parse_args(argv)
-    run(o.model, o.prompts, o.out, o.max_tokens, o.rules)
+    run(
+        o.model, o.prompts, o.out, o.max_tokens, o.rules,
+        rdepth_file=o.rdepth, rdepth_mode=o.rdepth_mode, rdepth_loops=o.rdepth_loops,
+        rdepth_tau=o.rdepth_tau, rdepth_alpha=o.rdepth_alpha, rdepth_beta=o.rdepth_beta,
+        rdepth_gate=o.rdepth_gate,
+    )

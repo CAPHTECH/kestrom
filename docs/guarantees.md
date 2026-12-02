@@ -111,6 +111,7 @@ proof that the model is clean (`python -m pydoc kestrom.inspect`, `kestrom.mirro
 - Anything about `kestrom rules run`, `kestrom rules build` and `kestrom rules weigh`: they edit no model and have no tier. They show the rules' answers on
   the inputs given.
 - With `kestrom-verify depth`: `depth bypass` audits output and recorded logit agreement against `OUTSIDE_IDS.json` and `events`, not the internal loop implementation of the external model; `depth scaling` is a measurement report (not a pass/fail gate) whose scores come from `SCORES.json` or inline `right` flags.
+- With `kestrom rdepth` / `kestrom generate --rdepth` (Experimental): requires read-only KV-shared layers (`num_kv_shared_layers > 0`, `previous_kvs` strictly `< first_shared`; non-shared architectures are explicitly refused). Zero-training looping saturates at `T=2` and can exhibit non-monotonic `+gain/-regress` trade-offs on conditional branching tasks; use `alu:` for exact integer arithmetic and `kv:` (step-0 launch) for unknown rules. `compare events` and `depth bypass` check bit-identity on outside and pre-event tokens (`events == []` / `< min(events)`), not accuracy after a loop fires.
 - With `kestrom ifc`: that the prompt split between `ids` and `clean_ids` or the choice of control/data keys is right. Strict prefix
   non-interference (G2 against clean Track B) covers tokens before the first `DATA` position only: if a `CONTROL` key appears after a
   `DATA` key without `ISOLATE_B`, Track B sees the generated `DATA` tokens (an indirect channel); `ISOLATE_B` is tested in unit tests

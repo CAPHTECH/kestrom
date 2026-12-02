@@ -70,3 +70,7 @@ These commands write deterministic, timestamp-free JSON (`indent=1`, exit `1` on
 | `"kestrom-kv-ingest-v1"` | `kv ingest` (`ingest_report.json`) | `mode`, `docs`, `reused`, `extracted`, `valid_count`, `outside_default_hits`, `verdict` (`"PASS"` \| `"FAIL"`) |
 
 `kv ingest` prints its verdict and exits 0 on `FAIL` as well.
+
+## Recurrent Depth map & generation metadata (`kestrom rdepth`, Experimental)
+
+`kestrom rdepth fit MODEL OUT.npz` writes a `kestrom-rdepth-v1` `.npz` (`allow_pickle=False`) holding `matrix` (`float32 [d, d]`) and `meta` (sorted JSON with `format`, `model_fingerprint`, `arch`, `layer_start`, `layer_end`, `hidden_size`, `method`, `scale`, `calibration_sha256`, `n_texts`, `n_tokens`, `val_cos_raw`, `val_cos_aligned`, `orthogonality_max_err`). When `kestrom generate --rdepth OUT.npz` runs, each JSONL row merges fired Stage-2 loop positions into `events` and adds `rdepth: {"stage1_active": bool, "fired_steps": int, "mean_T": float, "mode": str}`.
