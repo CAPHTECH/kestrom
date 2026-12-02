@@ -293,12 +293,18 @@ def check_template(model_dir, out_file=None):
 
 
 def _compact_cache(cache):
-    """Trim preallocated trailing empty slots from linear KV caches before saving."""
+    """Trim preallocated trailing empty slots from linear KV caches, and keys a sliding-window (rotating) cache will not
+    read again, before saving."""
     for c in cache:
         if hasattr(c, "keys") and hasattr(c, "values") and hasattr(c, "offset") and c.keys is not None:
             if 0 < c.offset < c.keys.shape[2] and getattr(c, "_idx", c.offset) == c.offset:
                 c.keys = c.keys[..., :c.offset, :]
                 c.values = c.values[..., :c.offset, :]
+            elif hasattr(c, "max_size") and getattr(c, "_idx", None) == c.keys.shape[2] > c.max_size:
+                # after a multi-token prefill the keys are in temporal order; the next update keeps only the last max_size
+                c.keys = c._trim(c.keys.shape[2] - c.max_size, c.keys)
+                c.values = c._trim(c.values.shape[2] - c.max_size, c.values)
+                c._idx = c.keys.shape[2]
 
 
 def prefill_prefix(model, prefix_ids: list[int]):
