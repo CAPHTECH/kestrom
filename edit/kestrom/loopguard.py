@@ -1,4 +1,4 @@
-"""Stop a repetition loop in the thinking, greedy (MLX), and keep the output the original's until then.
+"""Experimental (not being finished). Stop a repetition loop in the thinking, greedy (MLX), and keep the output the original's until then.
 A loop is a copy: the last WINDOW tokens of the thinking where every K-gram ending there already occurred earlier in the output (so a
 loop of slightly different copies counts too, once its pieces have all been seen). At the first one, the decoding goes back to the
 start of the copy and from there to the end of the thinking never completes a K-gram the output already holds (no-repeat n-gram, as

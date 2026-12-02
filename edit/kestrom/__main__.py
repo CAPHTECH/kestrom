@@ -18,7 +18,7 @@ Supported commands (enterprise / audit / runtime):
                                                         extract triggers and optional key facts from unstructured docs (`key-facts`, `entities`, `atomic`, `fast`)
   kv multihop MODEL BANK_DIR PROMPTS.json OUT.jsonl [MAX_TOKENS] [MAX_HOPS] [MAX_ACTIVE] [ROUTER.npz] [INDEX.json] [PROBE_MODE]
                                                         iterative cross-document KV chaining with bit-identical fallback on unmatched prompts
-  ifc {control, firewall} ...                           twin-track information flow control at decoding time (tier 1: check
+  ifc control ...                                       twin-track information flow control at decoding time (tier 1: check
                                                         with kestrom-verify compare events; MLX and PyTorch/CUDA)
   rules fit MODEL RULES.dsl DATA.json OUT.npz [BALANCE] [K] [STEPS] [LR] [LAYER]
                                                         probes for rules that read probed features
@@ -42,6 +42,8 @@ Supported commands (enterprise / audit / runtime):
                                                         safetensors folder or single .gguf) writing deterministic audit.json, audit.html, and audit.sarif
 
 Experimental commands (research / reproduction):
+  ifc firewall ...                                      twin-track decoding against secret leakage (tier 1)
+  generate --rules with phrase or loopguard lines       going back at a listed phrase or a thinking loop (not being finished)
   rdepth {fit, inspect} ...                             zero-training, Tier-1 mid-layer loop feedback map on KV-shared models
                                                         (use with kestrom generate --rdepth; default T=2 loopcd)
   rules write-mlp MODEL RULES.dsl DATA.json DST [BALANCE] [K]
