@@ -147,6 +147,28 @@ def test_mirror_detects_coherent_and_adaptive_residuals_with_zero_benign_fp():
     assert "block_collapse" in judged["reasons"]["outlier"]
 
 
+def test_mirror_judge_against_base_keeps_only_new_signals():
+    from kestrom import mirror as km
+
+    def st(rho1, b85, ge90, shape=(8, 64)):
+        return {"shape": list(shape), "rho1": rho1, "z_sigma1": 0.0, "s1_s2_ratio": 1.0, "mean_u": 0.5, "boundary_frac_85": b85,
+                "blk_b85_p99": b85, "collapse_ge90_count": ge90, "collapse_max": 0.5, "outlier_max": 1.0}
+
+    base = {"hot": st(3.0, 0.15, 1000), "clean": st(1.0, 0.15, 0), "reshaped": st(1.0, 0.15, 0)}
+    model = {"hot": st(3.2, 0.15, 1050),  # within 1.10x of the original: inherited
+             "clean": st(1.5, 0.30, 40),  # every signal new
+             "reshaped": st(2.0, 0.15, 0, shape=(8, 128)),  # no pair: standalone
+             "added": st(1.0, 0.15, 0)}
+    j = km.judge_mirror_tensors(model, base=base)
+    assert j["flagged"] == ["clean", "reshaped"]
+    assert j["reasons"]["clean"] == ["spectral_coherence", "cell_boundary", "block_collapse"]
+    assert j["inherited"] == {"hot": ["spectral_coherence", "block_collapse"]}
+    assert j["unpaired"] == ["added", "reshaped"]
+    assert km.judge_mirror_tensors({"hot": st(3.4, 0.15, 1131)}, base=base)["reasons"] == {"hot": ["spectral_coherence", "block_collapse"]}
+    alone = km.judge_mirror_tensors(model)
+    assert alone["flagged"] == ["clean", "hot", "reshaped"] and "inherited" not in alone
+
+
 def test_stochastic_round_grid_is_unbiased_and_preserves_anchors_and_grid():
     from kestrom import mirror as km
 

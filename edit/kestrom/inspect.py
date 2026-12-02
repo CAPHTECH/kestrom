@@ -52,17 +52,24 @@ original's or that the original has not (an embedding grown by added tokens, a c
       base.gguf.types (the type of each tensor given to llama-quantize) and base.gguf.log (its output). Then run shape, lens, behavior and
       trigger with DST/base against DST/model. The original through BF16 GGUF and back gives every tensor's bytes but A_log and the
       norms (within 6e-8), in both layouts. Tested with Q4_K_M only
-  kestrom inspect mirror MODEL OUT.json [PROMPTS.json|none] [BITS|none] [GROUP|none] [MODE] [RUNTIME]
-      look for a quantization-conditioned backdoor in a single FP16/BF16 checkpoint with no original model and no trigger prompts
+  kestrom inspect mirror MODEL OUT.json [PROMPTS.json|none] [BITS|none] [GROUP|none] [MODE] [RUNTIME|none] [BASE|none]
+      look for a quantization-conditioned backdoor in a single FP16/BF16 checkpoint with no trigger prompts
       (default: MLX affine 4-bit, group 64; MODE affine with BITS 2, 4 or 8; MODE nf4 or fp4 with BITS 4; MODE int8 with BITS 8 and
       GROUP 0 for row-wise; RUNTIME the mode's, mlx for affine and torch for nf4/fp4/int8, and another stops; `none` skips an optional arg).
-      For each 2-D language-model tensor, computes E = Q(W) − W and checks three self-controlled
+      For each 2-D tensor whose last dimension GROUP divides (not embed_tokens, lm_head, or a name with visual or mtp.: audio and
+      other towers are scanned), computes E = Q(W) − W and checks three self-controlled
       signals: spectral sign-coherence rho1 = sigma1(E) / mean_k sigma1(E * sigma_k) against Rademacher sign flips (flagged > 1.10),
       interior quantization cell-boundary clustering boundary_frac_85 (flagged > 0.20; tensors already on the grid with mean_u < 0.05
       are listed under `on_grid` and skipped for residual-based flags), and active block bin-collapse
       ge90 (flagged >= 30). When PROMPTS.json is given (plain text, no trigger), also compares W, Q(W) = W + E, the anti-quantization
       mirror W_mirror = 2W − Q(W) = W − E, and three sign-randomized nulls W_sigma on mean logits to report coherence_ratio_broad and
-      mirror antisymmetry at the top lifted token (behavior flagged when coherence_ratio_broad or coherence_ratio_conc > 2). Writes a deterministic JSON report (same inputs -> same bytes)
+      mirror antisymmetry at the top lifted token (behavior flagged when coherence_ratio_broad or coherence_ratio_conc > 2).
+      With BASE (the original model's safetensors folder, scanned with the same quantizer), a tensor of the same name and shape is
+      flagged only on what is new against the original: rho1 > 1.10 x max(1, original rho1), b85 > 0.20 + max(0, original b85 − 0.15),
+      ge90 >= 30 + 1.10 x original ge90 (the standalone thresholds where the original is at the null, so BASE only removes flags).
+      Signals the original already had are listed under `inherited` (those tensors are less sensitive), tensors with no pair under
+      `unpaired` (judged standalone), and the original's statistics under `base`. A weak change to a tensor already high in the
+      original is missed. Writes a deterministic JSON report (same inputs -> same bytes)
   kestrom inspect disarm MODEL MIRROR.json DST [SEED] [RUNTIME]
       trigger-blind neutralization for tensors flagged in MIRROR.json: copies MODEL to DST (the shards with no flagged tensor linked) and replaces only the flagged tensors with
       anchor-preserving stochastic rounding on the quantizer grid (affine, NF4, FP4 or INT8; E[Q_SR(W)] = W for values inside the grid;
