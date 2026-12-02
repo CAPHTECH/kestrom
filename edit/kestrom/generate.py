@@ -6,7 +6,7 @@ original's, so check it with kestrom-verify compare events against two runs of t
   --rules          the rules: a .dsl file, or a fit of kestrom rules fit when they read probed features
   --rdepth         Experimental: kestrom-rdepth-v1 .npz map from `kestrom rdepth fit` (KV-shared models only; Tier 1)
   --rdepth-mode    loopcd (default) or procrustes
-  --rdepth-loops   loop passes T (default 2; T>2 warns of saturation and is capped at 4)
+  --rdepth-loops   loop passes T (default 2; 3 and 4 warn of saturation, above 4 is refused)
   --rdepth-tau     Stage-2 confidence threshold for T=1 bypass (default 0.98)
   --rdepth-alpha   anchored feedback mix weight (default 0.25)
   --rdepth-beta    LoopCD contrast weight (default 0.5)
@@ -18,7 +18,8 @@ kept: whether the final output kept the tokens before it; a phrase also string a
 when it gave up), with an open line open (the class the answer opens with by that line, null where the rules answered none
 and the line gives no class, the answer was left alone, the thinking did not end or the answer was cut short of it), with a kv line
 kv (the matched bank entry key, a list of keys when MAX_MATCH > 1 matches several, or null where no entry matched), and with an alu line
-alu (each inline sidecar arithmetic firing whose whole value the output holds: position, expr, injected)."""
+alu (each inline sidecar arithmetic firing whose whole value the output holds: position, expr, injected); with --rdepth, events
+also hold the positions where the loop ran, and rdepth (stage1_active, fired_steps, mean_T, mode)."""
 import argparse
 import json
 import re

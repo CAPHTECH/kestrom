@@ -208,6 +208,25 @@ def test_solve_feedback_matrix_procrustes_ridge_and_guards():
         rdepth.solve_feedback_matrix(h_out, h_in, method="lora")
 
 
+def test_solve_feedback_matrix_fits_unit_rows_and_scale_restores_magnitude():
+    rng = np.random.default_rng(3)
+    d = 8
+    q_true, _ = np.linalg.qr(rng.normal(size=(d, d)))
+    q_sink, _ = np.linalg.qr(rng.normal(size=(d, d)))
+    h_out = rng.normal(size=(200, d))
+    h_in = 3.0 * h_out @ q_true
+    h_in[::25] = 100.0 * h_out[::25] @ q_sink  # a few high-norm rows that follow another map
+    R, st = rdepth.solve_feedback_matrix(h_out, h_in, method="procrustes")
+    ordinary = [i for i in range(170) if i % 25]
+    cos = np.sum((h_out[ordinary] @ R) * h_in[ordinary], -1) / np.linalg.norm(h_out[ordinary] @ R, axis=-1) / np.linalg.norm(h_in[ordinary], axis=-1)
+    assert np.mean(cos) > 0.85  # the unit-row fit follows the ordinary rows, not the high-norm ones
+    for method, lam in (("procrustes", 10.0), ("ridge", 1e-6)):
+        x_out = rng.normal(size=(120, d))
+        R, st = rdepth.solve_feedback_matrix(x_out, 3.0 * x_out @ q_true, method=method, ridge_lambda=lam)
+        ratio = st["scale"] * np.linalg.norm(x_out @ R, axis=-1) / np.linalg.norm(3.0 * x_out @ q_true, axis=-1)
+        assert np.median(ratio) == pytest.approx(1.0, abs=0.02), method  # the norm ratio is applied once
+
+
 def test_load_calibration_texts_bundled_and_custom(tmp_path):
     texts, sha1 = rdepth.load_calibration_texts()
     texts2, sha2 = rdepth.load_calibration_texts()
@@ -295,6 +314,26 @@ def test_save_load_map_allow_pickle_false_and_1byte_safetensors_tamper(tmp_path)
     info_unsup, ok_unsup = rdepth.inspect_model_and_map(model_dir, bad_model)
     assert ok_unsup is False
     assert info_unsup["supported"] is False
+
+
+def test_inspect_refuses_non_orthogonal_procrustes_and_load_map_refuses_bad_meta(tmp_path):
+    model_dir = _make_fake_model_dir(tmp_path / "model")
+    model = _dummy_kv_shared_model(num_layers=42, num_shared=18, hidden_size=4)
+    meta = {"format": rdepth.FORMAT, "model_fingerprint": kv.model_fingerprint(model_dir), "layer_start": 24, "layer_end": 35,
+            "hidden_size": 4, "method": "procrustes", "scale": 1.0}
+    stretched = tmp_path / "stretched.npz"
+    rdepth.save_map(stretched, np.diag([5.0, 0.1, 1.0, 1.0]), meta)
+    info, ok = rdepth.inspect_model_and_map(model_dir, model, stretched)
+    assert ok is False and "not orthogonal" in info["map_error"]
+    rdepth.save_map(stretched, np.diag([5.0, 0.1, 1.0, 1.0]), dict(meta, method="ridge"))
+    assert rdepth.inspect_model_and_map(model_dir, model, stretched)[1] is True  # ridge maps are not orthogonal
+
+    for name, raw in (("badjson", "{not json"), ("list", json.dumps([rdepth.FORMAT])),
+                      ("noband", json.dumps({k: v for k, v in meta.items() if k != "layer_start"}))):
+        bad = tmp_path / f"{name}.npz"
+        np.savez(str(bad), matrix=np.eye(4, dtype=np.float32), meta=np.array(raw))
+        with pytest.raises(SystemExit, match="rdepth: "):
+            rdepth.load_map(bad, model=model)
 
 
 # ---------------------------------------------------------------------------
@@ -757,10 +796,16 @@ def test_decode_rdepth_thinking_gate_dynamic_span_and_outside_bypass(monkeypatch
     )
     model = _build_synthetic_mlx_gemma4(mx, "0" * len(vocab), plan)
     monkeypatch.setattr("mlx_lm.models.cache.make_prompt_cache", lambda m: m.make_cache())
+    # The readout must use the model module's own (compiled) softcap, as model() does; this one records and keeps the logits.
+    softcaps = []
+    monkeypatch.setattr(sys.modules[type(model.language_model).__module__], "logit_softcap",
+                        lambda cap, x: (softcaps.append(cap), x)[1], raising=False)
+    model.language_model.final_logit_softcapping = 30.0
 
     ids = [0, 1, 2]
     prompt_text = tok.decode(ids)
     toks, finish, fired, _, meta = rdepth.decode_rdepth(model, tok, ids, max_tokens=10, cfg=cfg, prompt_text=prompt_text)
+    assert softcaps and set(softcaps) == {30.0}
     assert finish == "stop"
     assert tok.decode(toks) == "<|channel>thought\nB<channel|>C"
     # Only step 1 (inside thought block) should have triggered T=2!

@@ -10,11 +10,11 @@ Commands (Experimental):
                                    [--method {procrustes,ridge}] [--val-ratio 0.15]
       fit closed-form feedback map R_{b->a} on unlabeled natural prose and write kestrom-rdepth-v1 .npz
   kestrom rdepth inspect MODEL [RDEPTH.npz]
-      inspect KV-shared band compatibility (and verify RDEPTH.npz fingerprint, band, and orthogonality)
+      inspect KV-shared band compatibility (and verify RDEPTH.npz fingerprint, band, and, for a procrustes map, orthogonality; exit 1 if one fails)
 
 Use with `kestrom generate --rdepth RDEPTH.npz` (default `--rdepth-mode loopcd`, `--rdepth-loops 2`,
 `--rdepth-tau 0.98`, `--rdepth-alpha 0.25`, `--rdepth-beta 0.5`, `--rdepth-gate auto`). Zero-training
-depth scaling saturates at T=2; T>2 warns to stderr and is capped at 4. Unsupported architectures
+depth scaling saturates at T=2; T=3 and T=4 warn to stderr, and T>4 is refused. Unsupported architectures
 (models without read-only KV-shared layers) are explicitly refused.
 """
 from __future__ import annotations
@@ -42,6 +42,7 @@ GATES = ("auto", "thinking", "always")
 DEFAULT_MODE = "loopcd"
 DEFAULT_LOOPS = 2
 MAX_LOOPS = 4
+ORTHO_TOL = 1e-4  # `rdepth inspect`: max |R^T R - I| of a procrustes map (float32 storage gives ~1e-6)
 DEFAULT_TAU = 0.98
 DEFAULT_ALPHA = 0.25
 DEFAULT_BETA = 0.5
@@ -176,7 +177,7 @@ def solve_feedback_matrix(
     h_in: np.ndarray,
     method: str = "procrustes",
     val_ratio: float = 0.15,
-    ridge_lambda: float = 1e-2,
+    ridge_lambda: float = 10.0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Solve closed-form feedback map R_{b->a} (row-vector convention `h_out @ R ~ h_in`) with quality guard."""
     if method not in METHODS:
@@ -208,17 +209,21 @@ def solve_feedback_matrix(
     if not math.isfinite(scale) or scale <= 0.0:
         raise SystemExit(f"rdepth: invalid norm scale {scale!r}")
 
+    # Fit on unit rows (as kestrom-lab rdepth `_solve_map`, which L0-L4 validated): high-norm rows do not dominate R,
+    # and the norm ratio is carried by `scale` alone, so the runtime `scale * h_out @ R` restores h_in's magnitude.
+    U_out = A_tr / np.maximum(np.linalg.norm(A_tr, axis=-1, keepdims=True), 1e-12)
+    U_in = B_tr / np.maximum(np.linalg.norm(B_tr, axis=-1, keepdims=True), 1e-12)
     if method == "procrustes":
         try:
             from scipy.linalg import orthogonal_procrustes
 
-            R_f64, _ = orthogonal_procrustes(A_tr, B_tr)
+            R_f64, _ = orthogonal_procrustes(U_out, U_in)
         except ImportError:
-            u, _, vt = np.linalg.svd(A_tr.T @ B_tr, full_matrices=False)
+            u, _, vt = np.linalg.svd(U_out.T @ U_in, full_matrices=False)
             R_f64 = u @ vt
     else:
-        gram = A_tr.T @ A_tr + float(ridge_lambda) * np.eye(d, dtype=np.float64)
-        R_f64 = np.linalg.solve(gram, A_tr.T @ B_tr)
+        gram = U_out.T @ U_out + float(ridge_lambda) * np.eye(d, dtype=np.float64)
+        R_f64 = np.linalg.solve(gram, U_out.T @ U_in)
 
     R_f32 = R_f64.astype(np.float32)
     if not np.all(np.isfinite(R_f32)):
@@ -297,13 +302,14 @@ def load_map(
             if "matrix" not in data.files or "meta" not in data.files:
                 raise SystemExit(f"rdepth: {p} missing required 'matrix' or 'meta' arrays")
             mat = np.array(data["matrix"], dtype=np.float32, copy=True)
-            meta_raw = str(data["meta"].item())
-    except ValueError as exc:
+            meta = json.loads(str(data["meta"].item()))
+    except ValueError as exc:  # json.JSONDecodeError is a ValueError
         raise SystemExit(f"rdepth: refused to load {p} safely (allow_pickle=False): {exc}") from None
 
-    meta = json.loads(meta_raw)
     if not isinstance(meta, dict) or meta.get("format") != FORMAT:
-        raise SystemExit(f"rdepth: unsupported format in {p}: {meta.get('format')!r} (expected {FORMAT!r})")
+        raise SystemExit(f"rdepth: unsupported format in {p} (expected a JSON object with format {FORMAT!r})")
+    if not all(isinstance(meta.get(k), int) and not isinstance(meta.get(k), bool) for k in ("layer_start", "layer_end")):
+        raise SystemExit(f"rdepth: {p} meta needs integer layer_start and layer_end")
     if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or not np.all(np.isfinite(mat)):
         raise SystemExit(f"rdepth: invalid or non-finite matrix in {p}: shape={mat.shape}")
     if int(meta.get("hidden_size", -1)) != mat.shape[0]:
@@ -523,8 +529,6 @@ def _gemma4_run_band_and_readout(
     intermediates: list[tuple[Any, Any]],
     per_layer_inputs: list[Any],
 ) -> tuple[Any, Any]:
-    import mlx.core as mx
-
     lm, inner, _ = _lm_and_inner(model)
     n_layers = len(inner.layers)
     for idx in range(la, lb + 1):
@@ -557,7 +561,8 @@ def _gemma4_run_band_and_readout(
     else:
         out = lm.lm_head(out)
     if lm.final_logit_softcapping is not None:
-        out = mx.tanh(out / lm.final_logit_softcapping) * lm.final_logit_softcapping
+        # The model module's own (compiled) softcap, as `model()` calls it: an uncompiled tanh differs in float16.
+        out = sys.modules[type(lm).__module__].logit_softcap(lm.final_logit_softcapping, out)
     return h_out, out[0, -1, :]
 
 
@@ -896,6 +901,10 @@ def inspect_model_and_map(model_dir: str | Path, model: Any, map_path: str | Pat
 
     d = mat.shape[0]
     ortho_err = float(np.max(np.abs(mat.astype(np.float64).T @ mat.astype(np.float64) - np.eye(d))))
+    if meta["method"] == "procrustes" and ortho_err > ORTHO_TOL:
+        out["map_valid"] = False
+        out["map_error"] = f"rdepth: procrustes map is not orthogonal (max |R^T R - I| = {ortho_err:.3e} > {ORTHO_TOL:g})"
+        return out, False
     out["map_valid"] = True
     out["map"] = {
         "format": meta["format"],
