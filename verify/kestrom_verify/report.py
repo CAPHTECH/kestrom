@@ -142,6 +142,8 @@ def summary(path):
     out += [f"| {'PASS' if ok else 'FAIL'} | {name} | {n} / {of} |" for name, n, of, ok in verdict(r)]
     if "measure" in r:
         out += ["", f"**{NO_GUARANTEE}**"]
+    if "depth_scaling" in r:
+        out += ["", "**no guarantee: depth scaling is measured only**"]
     parts = ("forced", "greedy", "weights", "measure", "measure greedy", "diff", "declared", "container",
              "depth_bypass", "depth_scaling", "depth_speculative", "monotonicity_flags")
     for key in parts:

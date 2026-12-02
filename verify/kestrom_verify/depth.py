@@ -53,6 +53,11 @@ def _load_decoder(tokenizer: str | None) -> Callable[[list[int]], str]:
     return AutoTokenizer.from_pretrained(tokenizer).decode
 
 
+def _max_measured(vals: list[float | None]) -> float | None:
+    """The largest diff, or None when no row was checked or a checked row has no finite diff."""
+    return None if not vals or None in vals else max(vals)
+
+
 def _seq_with_stop(row: dict[str, Any]) -> list[int | None]:
     return list(row["tokens"]) + ([report.STOP] if row["finish"] == "stop" else [])
 
@@ -89,8 +94,8 @@ def bypass(
         raise SystemExit("duplicate prompt ids in outputs")
 
     out_list = report.read(outside_ids)
-    if not isinstance(out_list, list) or not all(isinstance(x, str) for x in out_list):
-        raise SystemExit(f"{outside_ids}: expected a JSON list of outside prompt id strings")
+    if not isinstance(out_list, list) or not all(isinstance(x, str) or _is_int(x) for x in out_list):
+        raise SystemExit(f"{outside_ids}: expected a JSON list of outside prompt ids (strings or integers)")
     if len(set(out_list)) != len(out_list):
         raise SystemExit(f"{outside_ids}: duplicate outside prompt ids")
     unknown = [x for x in out_list if x not in all_id_set]
@@ -120,10 +125,9 @@ def bypass(
     outside_logit_exact = 0
     pre_event_required = 0
     pre_event_logit_exact = 0
-    max_outside_logit_diff = 0.0
-    max_pre_event_logit_diff = 0.0
-    has_non_finite_outside_logit = False
-    has_non_finite_pre_event_logit = False
+    # Recorded diffs on the rows each logit check covers; None where the row has no finite value.
+    checked_logit_diffs: list[float | None] = []
+    pre_event_logit_diffs: list[float | None] = []
 
     for (qid, s, _), (_, s2, b2_row), (_, t, y) in data:
         b2_diff = b2_row.get("max_abs_logit_diff")
@@ -189,31 +193,20 @@ def bypass(
 
             if is_out or ev_empty:
                 logit_required += 1
-                if _is_finite_number(raw_ld) and float(raw_ld) == 0.0:
+                checked_logit_diffs.append(row_ld_out)
+                row_logit_ok = row_ld_out == 0.0
+                if row_logit_ok:
                     logit_exact += 1
-                    row_logit_ok = True
                     if is_out:
                         outside_logit_exact += 1
-                else:
-                    row_logit_ok = False
-                    if is_out:
-                        if _is_finite_number(raw_ld):
-                            max_outside_logit_diff = max(max_outside_logit_diff, float(raw_ld))
-                        else:
-                            has_non_finite_outside_logit = True
             elif min(events) > 0:
                 logit_required += 1
                 pre_event_required += 1
-                if _is_finite_number(raw_pre) and float(raw_pre) == 0.0:
+                pre_event_logit_diffs.append(row_pre_out)
+                row_logit_ok = row_pre_out == 0.0
+                if row_logit_ok:
                     logit_exact += 1
                     pre_event_logit_exact += 1
-                    row_logit_ok = True
-                else:
-                    row_logit_ok = False
-                    if _is_finite_number(raw_pre):
-                        max_pre_event_logit_diff = max(max_pre_event_logit_diff, float(raw_pre))
-                    else:
-                        has_non_finite_pre_event_logit = True
 
         rows_out.append(
             {
@@ -250,8 +243,8 @@ def bypass(
         "outside_logit_exact": outside_logit_exact,
         "pre_event_required": pre_event_required,
         "pre_event_logit_exact": pre_event_logit_exact,
-        "max_outside_logit_diff": None if has_non_finite_outside_logit else max_outside_logit_diff,
-        "max_pre_event_logit_diff": None if has_non_finite_pre_event_logit else max_pre_event_logit_diff,
+        "max_logit_diff": _max_measured(checked_logit_diffs),
+        "max_pre_event_logit_diff": _max_measured(pre_event_logit_diffs),
     }
     report.finish(
         out,
@@ -270,13 +263,10 @@ def bypass_cli(base1, base2, looped, outside_ids, tokenizer, out):
 
 
 def _resolve_depth_path(spec_file: str | Path, raw_path: str) -> Path:
-    p = Path(raw_path)
-    if p.is_absolute() or p.exists():
-        return p
-    rel = Path(spec_file).resolve().parent / p
-    if rel.exists():
-        return rel
-    raise SystemExit(f"{spec_file}: depth file not found: {raw_path!r}")
+    p = Path(spec_file).resolve().parent / raw_path  # relative to the spec's folder; an absolute path stays as it is
+    if not p.exists():
+        raise SystemExit(f"{spec_file}: depth file not found: {raw_path!r}")
+    return p
 
 
 def _extract_iter_map(row: dict[str, Any], key: str, path: str | Path) -> dict[str, float]:
@@ -318,8 +308,9 @@ def scaling(base: str | Path, depth_spec: str | Path, scores: str | Path, out: s
         if label in seen_labels:
             raise SystemExit(f"{depth_spec}: duplicate depth label {label!r}")
         seen_labels.add(label)
-        if not _is_finite_number(t_val) or float(t_val) <= 0:
-            raise SystemExit(f"{depth_spec}[{idx}]: 'T' must be a finite positive number")
+        prev_t = depth_entries[-1][1] if depth_entries else 1.0
+        if not _is_finite_number(t_val) or float(t_val) <= prev_t:
+            raise SystemExit(f"{depth_spec}[{idx}]: 'T' must be a finite number above the previous depth's T ({prev_t:g}; the base is T=1)")
         if not isinstance(raw_path, str) or not raw_path:
             raise SystemExit(f"{depth_spec}[{idx}]: 'path' must be a non-empty string")
         d_path = _resolve_depth_path(depth_spec, raw_path)
@@ -359,16 +350,20 @@ def scaling(base: str | Path, depth_spec: str | Path, scores: str | Path, out: s
                     raise SystemExit(f"{d_path}: inline scoring requires boolean 'right' on {qid!r}")
                 label_right_map[lbl][qid] = dr["right"]
     else:
-        unknown_scores = [k for k in scores_raw.keys() if k not in base_by_id]
+        # SCORES.json keys are JSON object keys, so always strings: an integer prompt id 0 is scored under "0".
+        key_ids = {str(qid) for qid in base_ids}
+        if len(key_ids) != len(base_ids):
+            raise SystemExit(f"{base}: prompt ids collide as SCORES.json keys (e.g. 0 and \"0\")")
+        unknown_scores = [k for k in scores_raw.keys() if k not in key_ids]
         if unknown_scores:
             raise SystemExit(f"{scores}: score ids not found in {base}: {unknown_scores[:5]}")
         for qid in base_ids:
             br = base_by_id[qid]
-            if qid not in scores_raw:
+            if str(qid) not in scores_raw:
                 if br.get("cls") == "outside":
                     continue
                 raise SystemExit(f"{scores}: missing score entry for prompt {qid!r}")
-            sc = scores_raw[qid]
+            sc = scores_raw[str(qid)]
             if not isinstance(sc, dict):
                 raise SystemExit(f"{scores}: entry for {qid!r} must be an object")
             cls = str(sc.get("cls", br.get("cls", "default")))
@@ -452,7 +447,7 @@ def scaling(base: str | Path, depth_spec: str | Path, scores: str | Path, out: s
             if d_ok and not b_ok:
                 gained_ids.append(qid)
                 cls_stats[cls]["gained"] += 1
-                if not b_stop:
+                if not b_stop and row["finish"] == "stop":
                     cutoff_resolved_gains.append(qid)
             elif b_ok and not d_ok:
                 regressed_ids.append(qid)
@@ -495,7 +490,7 @@ def scaling(base: str | Path, depth_spec: str | Path, scores: str | Path, out: s
         regressed_classes: list[str] = []
         for c in classes_sorted:
             cs = cls_stats[c]
-            b_c_acc = base_by_class[c]["acc"]
+            b_c_acc = base_by_class[c]["right"] / base_by_class[c]["total"]
             c_acc = cs["right"] / cs["total"]
             by_class_out[c] = {
                 "right": cs["right"],
@@ -640,6 +635,7 @@ def speculative(
     u0_exact = 0
     s1_exact = 0
     acc_rates: list[float] = []
+    count_rows = 0
     accepted_sum = 0
     draft_sum = 0
     full_sec_sum = 0.0
@@ -655,23 +651,21 @@ def speculative(
             s1_exact += 1
 
         k = None if s1_ok else report.first_difference(s, t)
-        f_exc = None
-        s_exc = None
-        if not s1_ok and k is not None:
-            f_exc = _excerpt(s, k, dec)
-            s_exc = _excerpt(t, k, dec)
-            print("SPECULATIVE MISMATCH", qid, k, "|", f_exc, "≠", s_exc)
+        if k is not None:
+            print("SPECULATIVE MISMATCH", qid, k, "|", _excerpt(s, k, dec), "≠", _excerpt(t, k, dec))
 
         if "acceptance_rate" in sp_row and sp_row["acceptance_rate"] is not None:
-            if not _is_finite_number(sp_row["acceptance_rate"]):
-                raise SystemExit(f"{spec}: non-finite acceptance_rate on {qid!r}")
-            acc_rates.append(float(sp_row["acceptance_rate"]))
+            rate = sp_row["acceptance_rate"]
+            if not (_is_finite_number(rate) and 0 <= rate <= 1):
+                raise SystemExit(f"{spec}: acceptance_rate on {qid!r} must be a number in [0, 1]")
+            acc_rates.append(float(rate))
         elif "accepted_tokens" in sp_row and "draft_tokens" in sp_row:
             a_tok, d_tok = sp_row["accepted_tokens"], sp_row["draft_tokens"]
-            if not (_is_finite_number(a_tok) and _is_finite_number(d_tok)) or float(d_tok) < 0:
-                raise SystemExit(f"{spec}: invalid accepted_tokens/draft_tokens on {qid!r}")
-            accepted_sum += int(a_tok)
-            draft_sum += int(d_tok)
+            if not (_is_int(a_tok) and _is_int(d_tok) and 0 <= a_tok <= d_tok):
+                raise SystemExit(f"{spec}: accepted_tokens/draft_tokens on {qid!r} must be integers with 0 <= accepted <= draft")
+            count_rows += 1
+            accepted_sum += a_tok
+            draft_sum += d_tok
 
         if "elapsed_sec" in f1_row and "elapsed_sec" in sp_row:
             f_sec, sp_sec = f1_row["elapsed_sec"], sp_row["elapsed_sec"]
@@ -688,11 +682,11 @@ def speculative(
                 "full twice the same": u0_ok,
                 "speculative exact": s1_ok,
                 "first difference": k,
-                "full_excerpt": f_exc,
-                "spec_excerpt": s_exc,
             }
         )
 
+    if acc_rates and count_rows:
+        raise SystemExit(f"{spec}: rows mix acceptance_rate with accepted_tokens/draft_tokens")
     mean_acc: float | None = None
     if acc_rates:
         mean_acc = round(sum(acc_rates) / len(acc_rates), 4)

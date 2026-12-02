@@ -106,6 +106,8 @@ def test_bypass_pass_without_and_with_logit_diff(tmp_path):
     assert ra["depth_bypass"]["non_firing_exact"] == 3
     assert ra["depth_bypass"]["same"] == 4
     assert ra["depth_bypass"]["events in the looped outputs"] == 5
+    assert ra["depth_bypass"]["max_logit_diff"] is None  # nothing measured
+    assert ra["depth_bypass"]["max_pre_event_logit_diff"] is None
 
     # Case B: with exact 0.0 logit diffs on outside, non-firing, pre-event, and base2
     b1, b2, lp, outs = _sample_bypass_rows(with_logits=True)
@@ -128,7 +130,7 @@ def test_bypass_pass_without_and_with_logit_diff(tmp_path):
     assert db["outside_logit_exact"] == 2
     assert db["pre_event_required"] == 2
     assert db["pre_event_logit_exact"] == 2
-    assert db["max_outside_logit_diff"] == 0.0
+    assert db["max_logit_diff"] == 0.0
     assert db["max_pre_event_logit_diff"] == 0.0
 
 
@@ -194,7 +196,7 @@ def test_bypass_fail_outside_false_firing(tmp_path):
     assert r["depth_bypass"]["outside_events_empty"] == 1
 
 
-def test_bypass_fail_outside_1ulp_logit_drift(tmp_path):
+def test_bypass_fail_outside_small_logit_drift(tmp_path):
     b1, b2, lp, outs = _sample_bypass_rows(with_logits=True)
     lp[0]["max_abs_logit_diff"] = 1e-5
     out = tmp_path / "report.json"
@@ -212,7 +214,7 @@ def test_bypass_fail_outside_1ulp_logit_drift(tmp_path):
     assert v["B1"][2] is True
     assert v["B1_logit"] == (4, 5, False)
     assert r["depth_bypass"]["outside_logit_exact"] == 1
-    assert r["depth_bypass"]["max_outside_logit_diff"] == pytest.approx(1e-5)
+    assert r["depth_bypass"]["max_logit_diff"] == pytest.approx(1e-5)
 
 
 @pytest.mark.parametrize("bad_mode", ["missing", "none", "nan"])
@@ -240,7 +242,7 @@ def test_bypass_fail_outside_missing_or_nan_logit_diff(tmp_path, bad_mode):
     r = json.loads(raw)
     v = _verdict_by_code(r)
     assert v["B1_logit"] == (4, 5, False)
-    assert r["depth_bypass"]["max_outside_logit_diff"] is None
+    assert r["depth_bypass"]["max_logit_diff"] is None
 
 
 def test_bypass_fail_non_firing_inside_logit_drift(tmp_path):
@@ -262,6 +264,7 @@ def test_bypass_fail_non_firing_inside_logit_drift(tmp_path):
     assert v["B1_logit"] == (4, 5, False)
     row_nf = next(x for x in r["depth_rows"] if x["id"] == "in_nf")
     assert row_nf["logit_ok"] is False
+    assert r["depth_bypass"]["max_logit_diff"] == pytest.approx(1e-6)  # non-firing rows count in the maximum
 
 
 @pytest.mark.parametrize("bad_val", [1e-5, None, float("nan")])
@@ -430,6 +433,7 @@ def test_scaling_explicit_scores_gain_regress_ntr_by_class_and_outside_exclusion
     ]
     t2_rows = [dict(r, tokens=[1, 2]) for r in base_rows]
     t4_rows = [dict(r, tokens=[1, 2, 3]) for r in base_rows]
+    t4_rows[5]["finish"] = "stop"  # a2: the cut-off base output now stops
     t8_rows = [dict(r, tokens=[1, 2, 3, 4, 5]) for r in base_rows]
 
     f_base = _write_jsonl(tmp_path / "base.jsonl", base_rows)
@@ -619,7 +623,7 @@ def test_scaling_validation_errors(tmp_path):
 
     # Non-positive T
     spec_zero = _write_json(tmp_path / "spec_zero.json", [{"label": "T0", "T": 0, "path": str(f_d1)}])
-    with pytest.raises(SystemExit, match="finite positive number"):
+    with pytest.raises(SystemExit, match="above the previous depth"):
         depth.scaling(f_base, spec_zero, f_scores, tmp_path / "r2.json")
 
     # Missing depth file
@@ -737,8 +741,7 @@ def test_speculative_fail_s1_token_and_finish_mismatch(tmp_path):
     assert r["depth_speculative"]["mismatches"] == 2
     by_id = {row["id"]: row for row in r["depth_rows"]}
     assert by_id["q0"]["first difference"] == 1
-    assert by_id["q0"]["full_excerpt"] == "1 2 3"
-    assert by_id["q0"]["spec_excerpt"] == "1 99 3"
+    assert "full_excerpt" not in by_id["q0"]  # decoded text depends on TOKENIZER: printed, not in the report
     assert by_id["q1"]["first difference"] == 3
     assert by_id["q2"]["first difference"] is None
 
@@ -768,7 +771,7 @@ def test_speculative_validation_errors(tmp_path):
     f2 = _write_jsonl(tmp_path / "f2.jsonl", full1)
 
     sp_nan = [{"id": "q0", "finish": "stop", "tokens": [1, 2], "acceptance_rate": float("nan")}]
-    with pytest.raises(SystemExit, match="non-finite acceptance_rate"):
+    with pytest.raises(SystemExit, match=r"acceptance_rate on .* must be a number in \[0, 1\]"):
         depth.speculative(f1, f2, _write_jsonl(tmp_path / "sp_nan.jsonl", sp_nan, allow_nan=True), tmp_path / "r1.json")
 
     sp_neg_sec = [{"id": "q0", "finish": "stop", "tokens": [1, 2], "elapsed_sec": -0.5}]
@@ -776,7 +779,7 @@ def test_speculative_validation_errors(tmp_path):
         depth.speculative(f1, f2, _write_jsonl(tmp_path / "sp_neg.jsonl", sp_neg_sec), tmp_path / "r2.json")
 
     sp_neg_draft = [{"id": "q0", "finish": "stop", "tokens": [1, 2], "accepted_tokens": 1, "draft_tokens": -2}]
-    with pytest.raises(SystemExit, match="invalid accepted_tokens/draft_tokens"):
+    with pytest.raises(SystemExit, match="must be integers with 0 <= accepted <= draft"):
         depth.speculative(f1, f2, _write_jsonl(tmp_path / "sp_draft.jsonl", sp_neg_draft), tmp_path / "r3.json")
 
 
@@ -899,3 +902,69 @@ def test_cli_depth_usage_and_unknown_subcommand():
     p_bad = _run_cli("depth", "bogus")
     assert p_bad.returncode != 0
     assert "depth bypass" in p_bad.stderr
+
+
+def test_bypass_and_scaling_accept_integer_prompt_ids(tmp_path):
+    rows = [{"id": 0, "finish": "stop", "tokens": [1, 2], "events": [], "right": False},
+            {"id": 1, "finish": "stop", "tokens": [3], "events": [], "right": True}]
+    f = _write_jsonl(tmp_path / "o.jsonl", rows)
+    depth.bypass(f, f, f, _write_json(tmp_path / "out.json", [0]), tmp_path / "bp.json")
+    assert _verdict_by_code(report.read(tmp_path / "bp.json"))["B1"] == (1, 1, True)
+
+    spec = _write_json(tmp_path / "spec.json", [{"label": "T2", "T": 2, "path": "o.jsonl"}])
+    scores = _write_json(tmp_path / "scores.json", {"0": {"base_right": False, "by_label": {"T2": True}},
+                                                    "1": {"base_right": True, "by_label": {"T2": True}}})
+    depth.scaling(f, spec, scores, tmp_path / "sc.json")
+    assert report.read(tmp_path / "sc.json")["depth_scaling"]["depths"]["T2"]["gained_ids"] == [0]
+
+
+def test_scaling_reads_depth_files_beside_the_spec_not_the_cwd(tmp_path, monkeypatch):
+    row = {"id": "p0", "cls": "c", "finish": "stop", "tokens": [1], "right": False}
+    (tmp_path / "s").mkdir()
+    f_base = _write_jsonl(tmp_path / "s" / "base.jsonl", [row])
+    _write_jsonl(tmp_path / "s" / "t2.jsonl", [dict(row, right=True)])
+    _write_jsonl(tmp_path / "t2.jsonl", [row])  # a different file of the same name in the current folder
+    spec = _write_json(tmp_path / "s" / "spec.json", [{"label": "T2", "T": 2, "path": "t2.jsonl"}])
+    monkeypatch.chdir(tmp_path)
+    depth.scaling(f_base, spec, _write_json(tmp_path / "scores.json", {}), tmp_path / "r.json")
+    assert report.read(tmp_path / "r.json")["depth_scaling"]["depths"]["T2"]["right"] == 1
+
+
+def test_scaling_requires_increasing_T_and_keeps_class_delta_unrounded(tmp_path):
+    base = [{"id": f"p{i}", "cls": "c", "finish": "stop", "tokens": [1], "right": i == 0} for i in range(3)]
+    f_base = _write_jsonl(tmp_path / "base.jsonl", base)
+    _write_jsonl(tmp_path / "d.jsonl", [dict(r, right=i < 2) for i, r in enumerate(base)])
+    scores = _write_json(tmp_path / "scores.json", {})
+    for name, ts in (("down", [8, 2]), ("same", [2, 2]), ("one", [1])):
+        spec = _write_json(tmp_path / f"{name}.json", [{"label": f"L{i}", "T": t, "path": "d.jsonl"} for i, t in enumerate(ts)])
+        with pytest.raises(SystemExit, match="above the previous depth"):
+            depth.scaling(f_base, spec, scores, tmp_path / "r.json")
+    spec = _write_json(tmp_path / "ok.json", [{"label": "T2", "T": 2, "path": "d.jsonl"}])
+    depth.scaling(f_base, spec, scores, tmp_path / "r.json")
+    d = report.read(tmp_path / "r.json")["depth_scaling"]["depths"]["T2"]
+    assert d["by_class"]["c"]["delta_acc_vs_base"] == d["delta_acc_vs_base"] == 0.3333
+
+
+def test_speculative_rejects_bad_or_mixed_acceptance_fields(tmp_path):
+    full = _write_jsonl(tmp_path / "f.jsonl", [{"id": "q0", "finish": "stop", "tokens": [1]}, {"id": "q1", "finish": "stop", "tokens": [2]}])
+    cases = {
+        "over": ([{"accepted_tokens": 5, "draft_tokens": 4}, {}], "0 <= accepted <= draft"),
+        "float": ([{"accepted_tokens": 1.5, "draft_tokens": 4}, {}], "0 <= accepted <= draft"),
+        "rate": ([{"acceptance_rate": 1.2}, {}], r"in \[0, 1\]"),
+        "mixed": ([{"acceptance_rate": 1.0}, {"accepted_tokens": 0, "draft_tokens": 100}], "rows mix"),
+    }
+    for name, (extra, msg) in cases.items():
+        sp = _write_jsonl(tmp_path / f"{name}.jsonl", [dict({"id": f"q{i}", "finish": "stop", "tokens": [i + 1]}, **e) for i, e in enumerate(extra)])
+        with pytest.raises(SystemExit, match=msg):
+            depth.speculative(full, full, sp, tmp_path / "r.json")
+
+
+def test_scaling_cutoff_resolved_gains_needs_the_depth_output_to_stop(tmp_path):
+    base = [{"id": "p0", "cls": "c", "finish": "length", "tokens": [1], "right": False}]
+    f_base = _write_jsonl(tmp_path / "base.jsonl", base)
+    _write_jsonl(tmp_path / "cut.jsonl", [dict(base[0], right=True)])
+    _write_jsonl(tmp_path / "stop.jsonl", [dict(base[0], right=True, finish="stop")])
+    spec = _write_json(tmp_path / "spec.json", [{"label": "T2", "T": 2, "path": "cut.jsonl"}, {"label": "T4", "T": 4, "path": "stop.jsonl"}])
+    depth.scaling(f_base, spec, _write_json(tmp_path / "scores.json", {}), tmp_path / "r.json")
+    d = report.read(tmp_path / "r.json")["depth_scaling"]["depths"]
+    assert (d["T2"]["cutoff_resolved_gains"], d["T4"]["cutoff_resolved_gains"]) == ([], ["p0"])

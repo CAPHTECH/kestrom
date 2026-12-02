@@ -7,8 +7,9 @@ is written either way). These stop with no report: `logits` when W fails or the 
 otherwise, or other bytes); `compare` when its range report did not pass, PROMPTS.json does not fit the range or the outputs, or an
 edited output records an event before its first token; `compare` and `measure` when the outputs are not of the same prompts; `range`
 and `logits` when the edited weights have no output layer file of the same size; `diff` when a tensor name is in two shards, `range`
-and `logits` when one is in two shards of ORIGINAL; any of
-them when a value of the report is not a finite number (a NaN or an infinity, as from a NaN logit). A check
+and `logits` when one is in two shards of ORIGINAL; `depth` when an input does not fit (a duplicate or unknown prompt id, an invalid
+`finish`, `tokens` or `events`, a depth `T` not above the one before it, a missing depth file or score, invalid acceptance or timing
+fields); any of them when a value of the report is not a finite number (a NaN or an infinity, as from a NaN logit). A check
 passes when the count equals the total and the total is not zero (a check over no sequences checked nothing); D over no changes
 passes.
 
@@ -24,10 +25,10 @@ passes.
 | G2 (greedy, events) | `greedy` (range `events`) | The edited output is the original's, or first differs at or after the first event the edited output records |
 | D | `declared` | Every changed tensor, row, metadata field and file, and a change in the container anomalies, is inside the declaration |
 | C | `container` | Every scanned safetensors shard or GGUF file has no unreferenced trailing bytes, non-zero padding, or layout anomalies |
-| B1 / B1_logit | `depth_bypass` | Every prompt in `OUTSIDE_IDS.json` has `events == []` and greedy output identical to `BASE1`; when logit diffs are present, outside, non-firing, and `min(events) > 0` pre-event logit diffs are finite and strictly `0.0` |
+| B1 / B1_logit | `depth_bypass` | Every prompt in `OUTSIDE_IDS.json` has `events == []` and greedy output identical to `BASE1`; when any LOOPED row records a logit diff, every outside and non-firing row records `max_abs_logit_diff` and every `min(events) > 0` row `pre_event_max_abs_logit_diff`, each strictly `0.0` (the numbers the looped run wrote; the checker computes no logits) |
 | S1 | `depth_speculative` | Every self-speculative or early-exit greedy output is bit-identical (`tokens` + `finish`) to the full-depth reference `FULL1` |
 
-If U0 fails, G1 and G2 in that report mean nothing. W and D read only bytes; `range` and `diff` run no model and check no U0.
+If U0 fails, G1 and G2 (B1, B1_logit and S1 for `depth`) in that report mean nothing. W and D read only bytes; `range` and `diff` run no model and check no U0.
 
 `compare` checks the output files it is given; it does not tie a file to the model and settings that wrote it. Write the outputs
 yourself, running the original twice: the original files given twice are not a second run. Its range must be a `range` (or
@@ -135,9 +136,9 @@ proof that the model is clean (`python -m pydoc kestrom.inspect`, `kestrom.mirro
 | `measure RUNTIME ORIGINAL EDITED INPUTS.json REPORT.json [ORIGINAL.jsonl ORIGINAL2.jsonl EDITED.jsonl]` | Tier 3 counts and U0 | the runtime's |
 | `diff ORIGINAL EDITED REPORT.json [DECLARED.json]` | Tier 2: every tensor, changed metadata keys, container anomalies, and D | numpy; gguf for GGUF |
 | `container MODEL REPORT.json` | Tier 2: container integrity (trailing bytes, inter-tensor gaps / non-zero padding, layout anomalies; C) and `chat_template` extraction | — (gguf for GGUF) |
-| `depth bypass BASE1.jsonl BASE2.jsonl LOOPED.jsonl OUTSIDE_IDS.json TOKENIZER REPORT.json` | Tier 1 bypass audit for looped models: U0, G2, B1 (and B1_logit when logit diffs are recorded). `TOKENIZER`: HF folder or `none` | — (transformers for HF folder) |
-| `depth scaling BASE.jsonl DEPTH_SPEC.json SCORES.json REPORT.json` | Depth-by-depth `+gain/-regress`, `neg_transfer_rate`, cutoff-free net gain separation, optional loop telemetry, and `monotonicity_flags` (measured only) | — |
-| `depth speculative FULL1.jsonl FULL2.jsonl SPECULATIVE.jsonl TOKENIZER REPORT.json` | Self-speculative / early-exit exact match audit against full-depth greedy outputs (U0 and S1), plus optional acceptance rate and speedup | — (transformers for HF folder) |
+| `depth bypass BASE1.jsonl BASE2.jsonl LOOPED.jsonl OUTSIDE_IDS.json TOKENIZER REPORT.json` | Tier 1 bypass audit for looped models: U0, G2, B1 (and B1_logit when logit diffs are recorded). `OUTSIDE_IDS.json`: a list of prompt ids. `TOKENIZER`: HF folder or `none`, for the printed excerpts only | — (transformers for HF folder) |
+| `depth scaling BASE.jsonl DEPTH_SPEC.json SCORES.json REPORT.json` | Depth-by-depth `+gain/-regress`, `neg_transfer_rate`, cutoff-free net gain separation, optional loop telemetry, and `monotonicity_flags` (measured only). `DEPTH_SPEC.json`: `[{"label", "T", "path"}]`, `T` increasing from the base's 1, `path` relative to the spec's folder. `SCORES.json`: `{}` (or `{"source": "inline"}`) to read a boolean `right` from every row, else `{prompt id: {"base_right", "by_label": {label: bool}, "cls"}}`. Prompts of `cls` `outside` are not scored | — |
+| `depth speculative FULL1.jsonl FULL2.jsonl SPECULATIVE.jsonl TOKENIZER REPORT.json` | Self-speculative / early-exit exact match audit against full-depth greedy outputs (U0 and S1), plus the acceptance rate (`acceptance_rate` in [0, 1], or integer `accepted_tokens` / `draft_tokens`, on every row one way) and the speedup (`elapsed_sec` on FULL1 and SPECULATIVE rows) when recorded. `TOKENIZER` as for `bypass` | — (transformers for HF folder) |
 | `summary REPORT.json` | The report in markdown | — |
 
 RUNTIME is `mlx` (MLX on Apple Silicon: mlx, mlx-lm; `pip install ./verify[mlx]`) or `torch` (PyTorch with transformers, on CUDA,
