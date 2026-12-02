@@ -40,9 +40,9 @@ checks that pass say which tier the edit is in.
 
 | Tier | Statement | How it is checked |
 |---|---|---|
-| 1. Outputs | Greedy output is the same until the range is reached (G2). For a row edit also: every logit outside the range is bit-identical to the original's (G1) | Row edit: `range` (the range from the bytes, and every other byte the same: W), `logits` (G1), `compare` (G2). Decode-time edit: `compare events` (G2) |
+| 1. Outputs | Greedy output is the same until the range is reached (G2). For a row edit also: every logit outside the range is bit-identical to the original's (G1) | Row edit: `range` (the range from the bytes, and every other byte the same: W), `logits` (G1), `compare` (G2). Decode-time edit: `compare events` (G2). Looped model made elsewhere: `depth bypass` (B1), `depth speculative` (S1) |
 | 2. Weights | Only the declared tensors and rows changed (D). The movement of the outputs is counted, not bounded | `diff`, `measure` |
-| 3. Measured | What changed, and how much | `measure`, `diff` |
+| 3. Measured | What changed, and how much | `measure`, `diff`, `depth scaling` |
 
 The reports of `logits` and `measure`, which run the original twice, and of `compare`, which reads two runs of it, also check U0:
 the original model, run twice on the receiver's machine, gives the same logits and the same greedy output. The output guarantees

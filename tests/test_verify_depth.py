@@ -673,7 +673,7 @@ def test_scaling_cli_end_to_end(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_speculative_pass_with_acceptance_rate_and_speedup(tmp_path):
+def test_speculative_pass_with_acceptance_rate_and_no_times(tmp_path):
     full1 = [
         {"id": "q0", "finish": "stop", "tokens": [1, 2, 3], "elapsed_sec": 2.0},
         {"id": "q1", "finish": "length", "tokens": [4, 5, 6, 7], "elapsed_sec": 4.0},
@@ -695,9 +695,9 @@ def test_speculative_pass_with_acceptance_rate_and_speedup(tmp_path):
     assert va == {"U0": (2, 2, True), "S1": (2, 2, True)}
     assert ra["depth_speculative"]["mismatches"] == 0
     assert ra["depth_speculative"]["mean_acceptance_rate"] == pytest.approx(0.8)
-    assert ra["depth_speculative"]["speedup_vs_full"] == pytest.approx(2.0)
+    assert "speedup_vs_full" not in ra["depth_speculative"]  # elapsed_sec is a time: a report holds none
 
-    # accepted_tokens / draft_tokens without elapsed_sec
+    # accepted_tokens / draft_tokens
     spec_b = [
         {"id": "q0", "finish": "stop", "tokens": [1, 2, 3], "accepted_tokens": 3, "draft_tokens": 4},
         {"id": "q1", "finish": "length", "tokens": [4, 5, 6, 7], "accepted_tokens": 5, "draft_tokens": 6},
@@ -711,7 +711,6 @@ def test_speculative_pass_with_acceptance_rate_and_speedup(tmp_path):
     )
     rb = report.read(out_b)
     assert rb["depth_speculative"]["mean_acceptance_rate"] == pytest.approx(0.8)
-    assert rb["depth_speculative"]["speedup_vs_full"] is None
 
 
 def test_speculative_fail_s1_token_and_finish_mismatch(tmp_path):
@@ -773,10 +772,6 @@ def test_speculative_validation_errors(tmp_path):
     sp_nan = [{"id": "q0", "finish": "stop", "tokens": [1, 2], "acceptance_rate": float("nan")}]
     with pytest.raises(SystemExit, match=r"acceptance_rate on .* must be a number in \[0, 1\]"):
         depth.speculative(f1, f2, _write_jsonl(tmp_path / "sp_nan.jsonl", sp_nan, allow_nan=True), tmp_path / "r1.json")
-
-    sp_neg_sec = [{"id": "q0", "finish": "stop", "tokens": [1, 2], "elapsed_sec": -0.5}]
-    with pytest.raises(SystemExit, match="invalid elapsed_sec"):
-        depth.speculative(f1, f2, _write_jsonl(tmp_path / "sp_neg.jsonl", sp_neg_sec), tmp_path / "r2.json")
 
     sp_neg_draft = [{"id": "q0", "finish": "stop", "tokens": [1, 2], "accepted_tokens": 1, "draft_tokens": -2}]
     with pytest.raises(SystemExit, match="must be integers with 0 <= accepted <= draft"):

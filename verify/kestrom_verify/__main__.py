@@ -5,7 +5,7 @@ bytes); compare when its range report did not pass, PROMPTS.json does not fit th
 an event before its first token; compare and measure when the outputs are not of the same prompts; range and logits when the edited
 weights have no output layer file of the same size; diff when a tensor name is in two shards, range and logits when one is in two
 shards of ORIGINAL; depth when an input does not fit (a duplicate or unknown prompt id, an invalid finish, tokens or events,
-a depth T not above the one before it, a missing depth file or score, invalid acceptance or timing fields); any of them when a value
+a depth T not above the one before it, a missing depth file or score, invalid acceptance fields); any of them when a value
 of the report is not a finite number (a NaN or an infinity, as from a NaN logit).
   range ORIGINAL EDITED REPORT.json                        the range of a row edit, read from the bytes: the changed rows of the
                                                            output layer, and every other byte the same (W). Folders of

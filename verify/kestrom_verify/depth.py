@@ -638,11 +638,8 @@ def speculative(
     count_rows = 0
     accepted_sum = 0
     draft_sum = 0
-    full_sec_sum = 0.0
-    spec_sec_sum = 0.0
-    timing_complete = True
 
-    for (qid, s, f1_row), (_, s2, _), (_, t, sp_row) in data:
+    for (qid, s, _), (_, s2, _), (_, t, sp_row) in data:
         u0_ok = s == s2
         s1_ok = s == t
         if u0_ok:
@@ -667,15 +664,6 @@ def speculative(
             accepted_sum += a_tok
             draft_sum += d_tok
 
-        if "elapsed_sec" in f1_row and "elapsed_sec" in sp_row:
-            f_sec, sp_sec = f1_row["elapsed_sec"], sp_row["elapsed_sec"]
-            if not (_is_finite_number(f_sec) and _is_finite_number(sp_sec)) or float(f_sec) < 0 or float(sp_sec) < 0:
-                raise SystemExit(f"invalid elapsed_sec on {qid!r}")
-            full_sec_sum += float(f_sec)
-            spec_sec_sum += float(sp_sec)
-        else:
-            timing_complete = False
-
         rows_out.append(
             {
                 "id": qid,
@@ -693,17 +681,12 @@ def speculative(
     elif draft_sum > 0:
         mean_acc = round(accepted_sum / draft_sum, 4)
 
-    speedup: float | None = None
-    if timing_complete and spec_sec_sum > 0.0:
-        speedup = round(full_sec_sum / spec_sec_sum, 4)
-
     totals: dict[str, Any] = {
         "prompts": len(data),
         "full twice the same": u0_exact,
         "speculative exact": s1_exact,
         "mismatches": len(data) - s1_exact,
         "mean_acceptance_rate": mean_acc,
-        "speedup_vs_full": speedup,
     }
     report.finish(
         out,
