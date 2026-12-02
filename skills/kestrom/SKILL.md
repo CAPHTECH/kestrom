@@ -8,7 +8,7 @@ description: Use Kestrom to edit a language model inside a range and check the e
 Two packages. `kestrom-verify` (`verify/`, Apache-2.0) is the checker: it reads two models and their outputs and writes a report.
 `kestrom` (`edit/`, PolyForm or a commercial license) holds the editing tools. Help is in each module's docstring:
 `kestrom-verify` and `kestrom` with no arguments, `kestrom <command> --help`, `python -m pydoc kestrom.<module>` (generate, kv, ifc, rules, steer, loopguard, rows,
-trigger, find, mlp, units, train, inspect, audit). Read the help of a command before running it; this skill is a map, not the reference.
+trigger, find, mlp, units, train, inspect, audit, rdepth). Read the help of a command before running it; this skill is a map, not the reference.
 
 Install the Apache-2.0 checker from PyPI (`pip install "kestrom-verify[mlx]"` or `"kestrom-verify[torch]"` / `"kestrom-verify[gguf]"`), or install both packages from a clone: `pip install ./verify[mlx] ./edit[mlx]` (`./verify[torch] ./edit[torch]` for PyTorch/CUDA, supported by `kestrom-verify`, `kestrom ifc`, `kestrom bridge`, `kestrom inspect mirror`/`disarm`, and `kestrom audit`). Without installing, from the
 repository root: `PYTHONPATH=verify:edit python3 -m kestrom_verify ...` and `PYTHONPATH=verify:edit python3 -m kestrom ...`.
@@ -18,7 +18,7 @@ Other `kestrom` commands that run or quantize a model use MLX on Apple Silicon (
 
 | Tier | Edits | Checks | What you may say |
 |---|---|---|---|
-| 1. Outputs | `kestrom rows` (rows of the output layer), `kestrom generate --rules` (decoding-time edits, `open` and `kv` lines), `kestrom ifc` (twin-track non-interference) | `range` (W), `logits` (U0, G1), `compare` (U0, G2); for a looped model made elsewhere, `depth bypass` (U0, G2, B1) and `depth speculative` (U0, S1) | Greedy output is the original's (or reference track's) until the range is reached; for a row edit, every logit of an unchanged row is bit-identical (with a tied output layer: on inputs that hold no changed id) |
+| 1. Outputs | `kestrom rows` (rows of the output layer), `kestrom generate --rules` (decoding-time edits, `open` and `kv` lines), `kestrom ifc` (twin-track non-interference), `kestrom generate --rdepth` (Experimental mid-layer loop) | `range` (W), `logits` (U0, G1), `compare` (U0, G2); for a looped model made elsewhere, `depth bypass` (U0, G2, B1) and `depth speculative` (U0, S1) | Greedy output is the original's (or reference track's) until the range is reached; for a row edit, every logit of an unchanged row is bit-identical (with a tied output layer: on inputs that hold no changed id) |
 | 2. Weights | `kestrom edit ...`, `kestrom rules write-mlp`, `kestrom trigger` | `diff` with a declaration (D) | Only the declared tensors / rows changed. Nothing about outputs; `measure` counts how much they moved |
 | 3. Measured only | `kestrom merge`, `kestrom train sft-data`, any fine-tune or quantization made elsewhere | `measure`; `depth scaling` (gains and regressions by loop depth); `diff` (it pairs tensors by name: a folder quantized by `mlx_lm convert` packs and, for Qwen3.5, renames them, so it shows little beyond that); `kestrom inspect` (evidence to read) | Counts only. No guarantee |
 

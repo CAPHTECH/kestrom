@@ -8,7 +8,7 @@ high-confidence tokens bypass completely at T=1 (bit-identical, `events == []`).
 Commands (Experimental):
   kestrom rdepth fit MODEL OUT.npz [--texts CALIB.json] [--layer-start L_a] [--layer-end L_b]
                                    [--method {procrustes,ridge}] [--val-ratio 0.15]
-      fit closed-form feedback map R_{b->a} on unlabeled natural prose and write kestrom-rdepth-v1 .npz
+      fit closed-form feedback map R_{b->a} on unit rows of unlabeled natural prose (ridge: lambda 10) and write kestrom-rdepth-v1 .npz
   kestrom rdepth inspect MODEL [RDEPTH.npz]
       inspect KV-shared band compatibility (and verify RDEPTH.npz fingerprint, band, and, for a procrustes map, orthogonality; exit 1 if one fails)
 
@@ -422,7 +422,7 @@ def validate_rdepth_options(
 
 
 def check_rules_compatibility(side: dict[str, Any]) -> None:
-    """V1 coexistence guard (§2.5): refuse `--rdepth` combined with `add`/`out`/`move`/`ban` rules."""
+    """V1 coexistence guard (§2.5): refuse `--rdepth` combined with `add`/`out`/`move`/`ban` or any other logit rule."""
     conflicts: list[str] = []
     if side.get("adds"):
         conflicts.append("add")
