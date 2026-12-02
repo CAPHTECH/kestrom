@@ -1,7 +1,7 @@
 """kestrom: edit a language model inside a range you can check (kestrom-verify).
 
 Supported commands (enterprise / audit / runtime):
-  generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--max-tokens N]
+  generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--rdepth RDEPTH.npz] [--max-tokens N]
                                                         greedy decoding with the inference-time edits of a rules file; the
                                                         output is the original's until the first event
   kv compile MODEL RULES.dsl FACTS.json OUT_DIR [PREV_DIR] [PREFIX_MODE] [STORAGE]
@@ -42,6 +42,8 @@ Supported commands (enterprise / audit / runtime):
                                                         safetensors folder or single .gguf) writing deterministic audit.json, audit.html, and audit.sarif
 
 Experimental commands (research / reproduction):
+  rdepth {fit, inspect} ...                             zero-training, Tier-1 mid-layer loop feedback map on KV-shared models
+                                                        (use with kestrom generate --rdepth; default T=2 loopcd)
   rules write-mlp MODEL RULES.dsl DATA.json DST [BALANCE] [K]
                                                         the rules written into the last MLP (tier 2)
   rows lsq MODEL DATA.json LIST.txt DST [M] [LAMBDA]    the rows of the listed tokens by least squares toward target answers
@@ -57,7 +59,7 @@ Experimental commands (research / reproduction):
 A command that reads the tensors of a folder of safetensors by name stops on a name in two shards (which copy is the model's?).
 kestrom COMMAND --help prints the help of its module; every module's docstring has the details (python -m pydoc kestrom.generate, kestrom.kv, kestrom.bridge, kestrom.ifc, kestrom.rules, kestrom.steer, kestrom.loopguard,
 kestrom.rows, kestrom.trigger, kestrom.find, kestrom.mlp,
-kestrom.units, kestrom.train, kestrom.inspect, kestrom.mirror, kestrom.audit)."""
+kestrom.units, kestrom.train, kestrom.inspect, kestrom.mirror, kestrom.audit, kestrom.rdepth)."""
 import importlib
 import sys
 
@@ -76,6 +78,7 @@ COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile"
             "train": ("train", {"sft-data": "sft_data"}), "merge": ("train", "merge"),
             "inspect": ("inspect", {**{k: k for k in ("quant", "base", "shape", "lens", "behavior", "trigger", "gguf")},
                                     "mirror": "mirror:mirror", "disarm": "mirror:disarm"}),
+            "rdepth": ("rdepth", {"fit": "fit", "inspect": "inspect"}),
             "audit": ("audit", "audit")}
 
 
