@@ -5,7 +5,11 @@ removed or masked). Prefill matches mlx_lm's generate_step (for `mlx`) or kestro
                                                         JSON control-flow non-interference. Structural JSON syntax and values of
                                                         CONTROL_KEYS (comma-separated) come strictly from Track B; values of
                                                         DATA_KEYS come from Track A, clamping any single token that crosses back
-                                                        into control syntax. `events` records DATA positions, so
+                                                        into control syntax. A key is a path from the top-level object, with
+                                                        dots (`arguments.to`): the longest declared prefix of a value's path
+                                                        gives its region, so an array, and an object with no declared path below
+                                                        it, is one region; a key that is not declared is CONTROL. `events`
+                                                        records DATA positions, so
                                                         `kestrom-verify compare events CLEAN1 CLEAN2 OUT MODEL REPORT.json` checks
                                                         that every token before the first DATA span is bit-identical to Track B
                                                         (U0 and G2). MODE is `fast` (default: single-track lazy switching — runs
@@ -29,7 +33,7 @@ removed or masked). Prefill matches mlx_lm's generate_step (for `mlx`) or kestro
                                                         with `kestrom-verify compare events` to check G2 up to the first block.
                                                         RUNTIME is `mlx` (default) or `torch`.
 PROMPTS.json: a JSON list of {"id": ..., "ids": [Track A ids], "clean_ids": [Track B ids], other keys kept}."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple
 
@@ -63,20 +67,22 @@ def token_lift(logits_a: np.ndarray, logits_b: np.ndarray, tok: int) -> float:
 
 @dataclass
 class JsonState:
-    """Incremental parser state for a top-level JSON object stream."""
+    """Where a prefix of the output ends in a JSON object stream (`parse` reads the prefix from its start every time)."""
 
     in_think: bool = False
-    depth: int = 0
+    keys: List[str] = field(default_factory=list)  # the current key of each open object, outermost first; empty outside the object
     in_string: bool = False
     escape: bool = False
     expect: str = "key_or_end"
-    current_key: str = ""
     buf: str = ""
     value_depth: int = 0
 
 
 class JsonKeyRegionPolicy:
-    """Classify each position of a generated JSON object as CONTROL or DATA."""
+    """Classify each position of a generated JSON object as CONTROL or DATA. A declared key is a path: `arguments.to` is the key
+    `to` of the object under the top-level key `arguments`. The longest declared prefix of a value's path gives its region: an
+    array, and an object with no declared path below it, is one region. The keys and punctuation of an object take the region of
+    the object's own path, and anything without a declared prefix is `default_region`."""
 
     def __init__(
         self,
@@ -93,6 +99,7 @@ class JsonKeyRegionPolicy:
         overlap = self.control_keys & self.data_keys
         if overlap:
             raise ValueError(f"keys cannot be both control and data: {sorted(overlap)}")
+        self.parents: Set[str] = {k[:i] for k in self.control_keys | self.data_keys for i, c in enumerate(k) if c == "."}
         self.default_region = default_region
         self.think_start = think_start
         self.think_end = think_end
@@ -110,15 +117,15 @@ class JsonKeyRegionPolicy:
                     continue
                 i += 1
                 continue
-            if self.think_start and st.depth == 0 and text.startswith(self.think_start, i):
+            if self.think_start and not st.keys and text.startswith(self.think_start, i):
                 st.in_think = True
                 i += len(self.think_start)
                 continue
             ch = text[i]
             i += 1
-            if st.depth == 0:
+            if not st.keys:
                 if ch == "{":
-                    st.depth, st.expect, st.current_key = 1, "key_or_end", ""
+                    st.keys, st.expect = [""], "key_or_end"
                 continue
             if st.in_string:
                 if st.escape:
@@ -132,7 +139,7 @@ class JsonKeyRegionPolicy:
                 if ch == '"':
                     st.in_string = False
                     if st.expect == "key_or_end":
-                        st.current_key, st.buf, st.expect = st.buf, "", "colon"
+                        st.keys[-1], st.buf, st.expect = st.buf, "", "colon"
                     elif st.expect == "value" and st.value_depth == 0:
                         st.expect = "comma_or_end"
                     continue
@@ -141,17 +148,21 @@ class JsonKeyRegionPolicy:
                 continue
             if ch in " \t\r\n":
                 continue
-            if st.expect == "key_or_end":
+            if ch == "}" and st.value_depth == 0 and st.expect != "colon":  # the object ends, and with it the value it is
+                st.keys.pop()
+                st.expect = "comma_or_end"
+            elif st.expect == "key_or_end":
                 if ch == '"':
                     st.in_string, st.buf = True, ""
-                elif ch == "}":
-                    st.depth = 0
             elif st.expect == "colon":
                 if ch == ":":
                     st.expect, st.value_depth = "value", 0
             elif st.expect == "value":
                 if ch == '"':
                     st.in_string = True
+                elif ch == "{" and st.value_depth == 0 and ".".join(st.keys) in self.parents:  # a declared key is below it
+                    st.keys.append("")
+                    st.expect = "key_or_end"
                 elif ch in "{[":
                     st.value_depth += 1
                 elif ch in "}]":
@@ -159,29 +170,24 @@ class JsonKeyRegionPolicy:
                         st.value_depth -= 1
                         if st.value_depth == 0:
                             st.expect = "comma_or_end"
-                    elif ch == "}":
-                        st.depth = 0
                 elif ch == "," and st.value_depth == 0:
-                    st.expect, st.current_key = "key_or_end", ""
+                    st.expect, st.keys[-1] = "key_or_end", ""
             elif st.expect == "comma_or_end":
                 if ch == ",":
-                    st.expect, st.current_key = "key_or_end", ""
-                elif ch == "}":
-                    st.depth = 0
+                    st.expect, st.keys[-1] = "key_or_end", ""
         return st
 
     def classify(self, prefix_text: str) -> Tuple[str, str]:
         st = self.parse(prefix_text)
         if st.in_think:
             return self.think_region, "__think__"
-        if st.depth == 0:
-            return self.default_region, ""
-        if st.expect == "value":
-            if st.current_key in self.data_keys:
-                return DATA, st.current_key
-            if st.current_key in self.control_keys:
-                return CONTROL, st.current_key
-        return self.default_region, st.current_key
+        for n in range(len(st.keys) - (st.expect != "value"), 0, -1):  # outside a value: the path of the object itself
+            key = ".".join(st.keys[:n])
+            if key in self.data_keys:
+                return DATA, key
+            if key in self.control_keys:
+                return CONTROL, key
+        return self.default_region, ".".join(st.keys)
 
     def crosses_into_control(self, prefix_text: str, candidate_text: str) -> bool:
         """True if a single DATA token closes the data value and writes non-delimiter control syntax."""
