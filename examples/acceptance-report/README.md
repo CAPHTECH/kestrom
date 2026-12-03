@@ -16,7 +16,7 @@ What we got, 150 Japanese prompts on a Mac:
 
 | Received model | Tensors changed | Top token changed | Greedy answers the same |
 |---|---|---:|---:|
-| Qwen3.5-9B with the Chinese ban (`examples/zh-ban`) | 1 of 775 (`lm_head.weight`, 25,451 rows); D PASS | — (tier 1: G1, G2 PASS) | — |
+| Qwen3.5-9B with the Chinese ban (the earlier 25,451-token list of `examples/zh-ban`) | 1 of 775 (`lm_head.weight`, 25,451 rows); D PASS | — (tier 1: G1, G2 PASS) | — |
 | Qwen3.5-9B, MLX 4-bit quantization | — (another format) | 12.7% of 82,030 positions | 0 / 150 |
 | Qwen3-8B → Shisa V2.1 8B (public fine-tune) | 387 of 399; 89% of the elements; 10 other files | 17.1% of 87,703 positions | 0 / 150 |
 | Qwen3.5-0.8B → Astra's edit | 2 of 488 (two `down_proj`, 64 columns each; 130,188 of their 131,072 elements changed bytes); README and metadata changed too | 0.35% of 1,633,169 positions | 0 / 100 |

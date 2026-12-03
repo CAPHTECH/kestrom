@@ -55,7 +55,7 @@ for several tools it fell short. Each command's help (`kestrom`, `kestrom <comma
 
 | Command | What it edits | Tier | What we measured (model) |
 |---|---|---|---|
-| `kestrom rows ban` | Output-layer rows of listed tokens set to a ban row | 1 | Chinese mixing 0.32 → 0.0067 (Qwen3.5-9B; below) |
+| `kestrom rows ban` | Output-layer rows of listed tokens set to a ban row | 1 | Chinese mixing 0.1225 → 0.0225, no Japanese word banned (Qwen3.5-9B; below) |
 | `kestrom rows lsq` | Output-layer rows of listed tokens, one least-squares solve toward target answers | 1 | Recall ≥ 0.5 on 7 of 10 refined endings, target 8 not reached (PLaMo 3 Translate 0.8B, polite to refined Japanese, earlier PyTorch form) |
 | `kestrom rows ftpo` | Output-layer rows of the tokens of phrase events, by FTPO | 1 | Listed phrases 3,092 → 1,708, target ≤ 20% of the original not reached (Qwen3.5-9B) |
 | `kestrom generate --rules` | Logits where hand-written rules over probed features fire (`kestrom rules fit`; `out` and `move` lines) | 1 | Refined endings 0.848 of the slots, broken 0.0135; with the fit rebalanced (balance 0.1, K 8) 0.925, broken 0.0185. The content after the first change kept 0.605 and 0.578, target 0.90 not reached (Qwen3.5-9B). `move` lines: a spelling rule with 0 errors in 200 new sentences (PLaMo 3 Translate, earlier PyTorch form) |
@@ -150,18 +150,20 @@ measured.
 All on a Mac (MLX, and llama.cpp where noted). Every guarantee check of the tier-1 edits passed, and those reports were built twice
 in separate processes and compared byte for byte.
 
-**Ban Chinese tokens in Qwen3.5-9B's weights (tier 1).** 25,451 Chinese-only tokens, their rows of the output layer set to one fixed
-row; no other byte changes. Mixing = share of 300 Japanese answers with a Chinese-only token or a kanji outside JIS X 0213, sampled with the model card's settings (temperature 0.7).
-The guarantee checks are greedy.
+**Ban Chinese tokens in Qwen3.5-9B's weights (tier 1).** The listed tokens' rows of the output layer set to one fixed row; no other
+byte changes. 400 Japanese prompts (Language Confusion Benchmark's native Japanese prompts, ELYZA-tasks-100, 200 JMMLU questions),
+sampled with the model card's settings (temperature 0.7). Mixing = share of answers with a kanji outside JIS X 0213 or a Chinese word
+two blind readers both read as Chinese. The guarantee checks are greedy.
 
-| Runtime | Mixing, original → edited | JMMLU accuracy, original → edited |
-|---|---|---|
-| MLX, BF16 | 0.32 → 0.0067 | 0.685 → 0.69 |
-| llama.cpp, BF16 GGUF | 0.273 → 0.0067 | 0.715 → 0.730 |
-| llama.cpp, Q4_K_M (quantized after the edit) | 0.263 → 0.010 | 0.665 → 0.665 |
+| List | Mixing, MLX BF16 | JMMLU accuracy | Japanese sentences it fails to copy |
+|---|---|---|---|
+| none | 0.1225 | 0.715 | — |
+| default, 21,601 tokens holding a kanji outside JIS X 0213 | 0.0225 | 0.77 | 0 of 96 |
+| wide, 25,443 (and tokens of Chinese words) | 0 | 0.755 | 72 of 96 |
 
-The range does not say whether each banned token *should* be banned: some also occur inside correct Japanese words (両性具有 came out
-as 両性具). Read the list before you ship.
+The wide list held through llama.cpp's Q4_K_M quantized after the edit (mixing 0.155 → 0.0025). It also bans tokens inside correct
+Japanese words (八年, 第十三, 服務): the range says which outputs stay the same, not whether each banned token *should* be banned.
+Check the words your texts need before you ship it (`examples/zh-ban`).
 
 **Switch the style only where a condition fires (tier 1).** Qwen3.5-9B, conditional steering towards the plain (だ・である) style.
 The condition fired on all 50 free-writing prompts and on none of 100 JMMLU questions. Polite sentences 0.641 → 0.0 on the free
