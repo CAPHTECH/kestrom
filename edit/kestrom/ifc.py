@@ -8,8 +8,11 @@ removed or masked). Prefill matches mlx_lm's generate_step (for `mlx`) or kestro
                                                         into control syntax. A key is a path from the top-level object, with
                                                         dots (`arguments.to`): the longest declared prefix of a value's path
                                                         gives its region, so an array, and an object with no declared path below
-                                                        it, is one region; a key that is not declared is CONTROL. `events`
-                                                        records DATA positions, so
+                                                        it, is one region; a path with no declared prefix is CONTROL, and a key
+                                                        that itself holds a dot reads as that path. Declare CONTROL paths under an
+                                                        undeclared parent: below a DATA key the keys and punctuation come from
+                                                        Track A, and a CONTROL value there comes after the first DATA position.
+                                                        `events` records DATA positions, so
                                                         `kestrom-verify compare events CLEAN1 CLEAN2 OUT MODEL REPORT.json` checks
                                                         that every token before the first DATA span is bit-identical to Track B
                                                         (U0 and G2). MODE is `fast` (default: single-track lazy switching — runs
@@ -82,7 +85,8 @@ class JsonKeyRegionPolicy:
     """Classify each position of a generated JSON object as CONTROL or DATA. A declared key is a path: `arguments.to` is the key
     `to` of the object under the top-level key `arguments`. The longest declared prefix of a value's path gives its region: an
     array, and an object with no declared path below it, is one region. The keys and punctuation of an object take the region of
-    the object's own path, and anything without a declared prefix is `default_region`."""
+    the object's own path (the `,` or `}` that ends a number or a literal is still classified with that value), and anything
+    without a declared prefix is `default_region`. Every top-level object of the stream is read by the same keys."""
 
     def __init__(
         self,

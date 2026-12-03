@@ -118,13 +118,14 @@ proof that the model is clean (`python -m pydoc kestrom.inspect`, `kestrom.mirro
   covered: under a `CONTROL` key Track B writes it without having read the text, and under a `DATA` key it is not protected.
   Nothing is guaranteed about what a `DATA` value says: the untrusted text can change it, an injected text can reach a protected
   recipient as the body, and whatever reads the output must not take a `DATA` value as a command. A mistake Track B makes on the
-  instruction alone stays in the output. Only output written as one JSON object is read: not a tool call in the form a model's
+  instruction alone stays in the output. Only output written as JSON objects is read (every top-level object, by the same keys;
+  a key that itself holds a dot reads as that path): not a tool call in the form a model's
   chat template gives it where that is not JSON (Qwen3.5: `<function=NAME>` and `<parameter=KEY>` tags; Gemma 4:
   `call:NAME{...}`), and not arguments held as a JSON string (a string is one value, in one region). Not tested: several turns
   in which a tool's result decides the next call. Strict prefix
   non-interference (G2 against clean Track B) covers tokens before the first `DATA` position only: if a `CONTROL` key appears after a
   `DATA` key without `ISOLATE_B`, Track B sees the generated `DATA` tokens (an indirect channel); `ISOLATE_B` is tested in unit tests
-  only. In `kestrom ifc firewall`, `strict-public` guarantees zero information flow from the removed span (bit-identical to Track B),
+  only. A `CONTROL` path declared below a `DATA` key is such a key, and the keys and punctuation of that object come from Track A. In `kestrom ifc firewall`, `strict-public` guarantees zero information flow from the removed span (bit-identical to Track B),
   whereas `gated-public` guarantees only agreement with Track A up to the first blocked token — low-lift leakage below `TAU` is not
   bounded and must be measured.
 - Agreement across runtimes. The comparison is between the original and the edited model in the same runtime. llama.cpp and MLX give
