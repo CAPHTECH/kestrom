@@ -9,9 +9,9 @@ removed or masked). Prefill matches mlx_lm's generate_step (for `mlx`) or kestro
                                                         dots (`arguments.to`): the longest declared prefix of a value's path
                                                         gives its region, so an array, and an object with no declared path below
                                                         it, is one region; a path with no declared prefix is CONTROL, and a key
-                                                        that itself holds a dot reads as that path. Declare CONTROL paths under an
-                                                        undeclared parent: below a DATA key the keys and punctuation come from
-                                                        Track A, and a CONTROL value there comes after the first DATA position.
+                                                        that itself holds a dot reads as that path. A CONTROL path below a DATA key
+                                                        is refused: there the keys and punctuation come from Track A, and its
+                                                        value would come after the first DATA position.
                                                         `events` records DATA positions, so
                                                         `kestrom-verify compare events CLEAN1 CLEAN2 OUT MODEL REPORT.json` checks
                                                         that every token before the first DATA span is bit-identical to Track B
@@ -103,6 +103,9 @@ class JsonKeyRegionPolicy:
         overlap = self.control_keys & self.data_keys
         if overlap:
             raise ValueError(f"keys cannot be both control and data: {sorted(overlap)}")
+        below = sorted(c for c in self.control_keys if any(c.startswith(d + ".") for d in self.data_keys))
+        if below:  # its object's keys and punctuation would come from Track A, after the first DATA position
+            raise ValueError(f"a control path cannot be below a data key: {below}")
         self.parents: Set[str] = {k[:i] for k in self.control_keys | self.data_keys for i, c in enumerate(k) if c == "."}
         self.default_region = default_region
         self.think_start = think_start

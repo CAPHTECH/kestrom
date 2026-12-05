@@ -125,7 +125,7 @@ proof that the model is clean (`python -m pydoc kestrom.inspect`, `kestrom.mirro
   in which a tool's result decides the next call. Strict prefix
   non-interference (G2 against clean Track B) covers tokens before the first `DATA` position only: if a `CONTROL` key appears after a
   `DATA` key without `ISOLATE_B`, Track B sees the generated `DATA` tokens (an indirect channel); `ISOLATE_B` is tested in unit tests
-  only. A `CONTROL` path declared below a `DATA` key is such a key, and the keys and punctuation of that object come from Track A. In `kestrom ifc firewall`, `strict-public` guarantees zero information flow from the removed span (bit-identical to Track B),
+  only. A `CONTROL` path below a `DATA` key is refused (`ValueError`): the keys and punctuation of that object would come from Track A. In `kestrom ifc firewall`, `strict-public` guarantees zero information flow from the removed span (bit-identical to Track B),
   whereas `gated-public` guarantees only agreement with Track A up to the first blocked token — low-lift leakage below `TAU` is not
   bounded and must be measured.
 - Agreement across runtimes. The comparison is between the original and the edited model in the same runtime. llama.cpp and MLX give
