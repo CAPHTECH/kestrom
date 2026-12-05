@@ -16,7 +16,7 @@ removed or masked). Prefill matches mlx_lm's generate_step (for `mlx`) or kestro
                                                         (a token id, or `none`), Track B ingests that neutral token during DATA spans.
                                                         RUNTIME is `mlx` (default, Apple Silicon) or `torch` (PyTorch/transformers:
                                                         CUDA, else MPS, else CPU).
-  kestrom ifc firewall MODEL PROMPTS.json OUT.jsonl [MODE] [TAU] [MAX_TOKENS] [RUNTIME]
+  kestrom ifc firewall MODEL PROMPTS.json OUT.jsonl [MODE] [TAU] [MAX_TOKENS] [RUNTIME]   (Experimental)
                                                         Semantic secret leakage firewall. MODE is `strict-public` (default) or
                                                         `gated-public`; TAU is the log-probability lift threshold in nats (2.0).
                                                         `strict-public` emits Track B everywhere in public spans with `events=[]`,
