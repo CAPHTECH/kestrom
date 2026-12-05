@@ -387,6 +387,28 @@ def test_compact_cache_roundtrip_with_mlx():
         assert loaded[0].offset == 10 and mx.array_equal(loaded[0].keys, c.keys)
 
 
+def test_compact_cache_drops_keys_a_sliding_window_no_longer_reads():
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    from mlx_lm.models.cache import RotatingKVCache
+
+    def filled():
+        c = RotatingKVCache(max_size=8)
+        for n in (12, 7):  # two multi-token prefill chunks
+            x = mx.random.normal((1, 2, n, 4), key=mx.random.key(n))
+            c.update_and_fetch(x, x + 1)
+        return c
+
+    full, cut = filled(), filled()
+    assert full.keys.shape[2] > 8
+    kv._compact_cache([cut])
+    assert cut.keys.shape[2] == 8 and cut.offset == full.offset
+    for n in (5, 1):  # the next turn: a multi-token prefill, then one decoded token
+        x = mx.random.normal((1, 2, n, 4), key=mx.random.key(100 + n))
+        (fk, fv), (ck, cv) = full.update_and_fetch(x, x), cut.update_and_fetch(x, x)
+        assert mx.array_equal(fk, ck) and mx.array_equal(fv, cv)
+
+
 STATEFUL_DSL = (
     'in b_w: match "billing"\n'
     'in a_w: match "auth"\n'
