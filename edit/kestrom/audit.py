@@ -5,8 +5,13 @@ audit.json, audit.html, and audit.sarif (no timestamps; rebuilds byte for byte).
       MODEL_DIR may be a safetensors folder or a single .gguf file.
       writes container.json, diff.json (when BASE_DIR is given), mirror.json (for safetensors), audit.json,
       audit.html, and audit.sarif into OUT_DIR.
+      With a safetensors BASE_DIR, mirror also scans the original and flags only what is new against it (`kestrom inspect
+      mirror … BASE`); signals the original already had are listed as `inherited`. Without BASE_DIR, mirror flags cannot tell a
+      released model's natural outliers from a planted backdoor, so the mirror check is MEASURED (flags listed, verdict not FLAGGED):
+      accept a released model by the sha256 of its files against the publisher's.
       Exits 0 on PASS (BASE_DIR + DECLARED.json checked with no outside changes, clean container, and a mirror scan
-      with no flags) or NO_FINDINGS (no flags, but no declaration checked or, for a GGUF file, mirror SKIPPED), 1 on FLAGGED.
+      with no flags), NO_FINDINGS (no flags, but no declaration checked or, for a GGUF file, mirror SKIPPED) or MEASURED (standalone
+      mirror flags, nothing else flagged), 1 on FLAGGED.
       Refuses an OUT_DIR inside MODEL_DIR or BASE_DIR, a safetensors folder of which mirror scans no tensor, and a tensor name in two
       shards (diff and mirror stop on it)."""
 import html
@@ -84,12 +89,12 @@ def _render_sarif(doc: dict[str, Any]) -> dict[str, Any]:
                     "message": {"text": msg},
                     "locations": [{"physicalLocation": {"artifactLocation": {"uri": str(doc["model"]["path"])}}}],
                 })
-        elif chk["id"] == "mirror" and chk["status"] == "FLAGGED":
+        elif chk["id"] == "mirror" and chk["status"] in ("FLAGGED", "MEASURED"):
             for tensor_name in chk["flagged"]:
                 reasons = chk["reasons"].get(tensor_name, [])
                 results.append({
                     "ruleId": "KESTROM-MIRROR-FLAGGED",
-                    "level": "error",
+                    "level": "error" if chk["status"] == "FLAGGED" else "note",
                     "message": {"text": f"Flagged tensor {tensor_name}: {', '.join(reasons) or 'mirror anomaly'}"},
                     "locations": [{"physicalLocation": {"artifactLocation": {"uri": str(doc["model"]["path"])}}}],
                 })
@@ -106,7 +111,7 @@ def _render_sarif(doc: dict[str, Any]) -> dict[str, Any]:
 def _render_html(doc: dict[str, Any]) -> str:
     esc = html.escape
     verdict = doc["verdict"]
-    badge_cls = "badge-pass" if verdict == "PASS" else ("badge-neutral" if verdict == "NO_FINDINGS" else "badge-fail")
+    badge_cls = {"PASS": "badge-pass", "NO_FINDINGS": "badge-neutral", "MEASURED": "badge-warn"}.get(verdict, "badge-fail")
     rows = []
     chat_templates: dict[str, dict[str, Any]] = {}
     for chk in doc["checks"]:
@@ -145,7 +150,9 @@ def _render_html(doc: dict[str, Any]) -> str:
             detail = (
                 f"scanned {chk['tensors_scanned']} tensors ({chk['quantizer']['mode']} "
                 f"{chk['quantizer']['bits']}-bit g{chk['quantizer']['group']} {chk['quantizer']['runtime']}); "
-                f"flagged {len(chk['flagged'])}; max_rho1={ws.get('max_rho1', 0.0):.4f}, "
+                f"flagged {len(chk['flagged'])}"
+                + (f", inherited from the original {len(chk['inherited'])}" if "inherited" in chk else "")
+                + f"; max_rho1={ws.get('max_rho1', 0.0):.4f}, "
                 f"max_b85={ws.get('max_b85', 0.0):.4f}, max_ge90={ws.get('max_collapse_ge90', 0)}"
             )
         rows.append(
@@ -284,11 +291,12 @@ def audit(
         })
     else:
         mirror_out = out_path / "mirror.json"
-        mirror.mirror(model_dir, str(mirror_out), None, bits, group, mode, runtime)
+        mbase = base if base is not None and Path(base).is_dir() else None
+        mirror.mirror(model_dir, str(mirror_out), None, bits, group, mode, runtime, mbase)
         mres = json.loads(mirror_out.read_text(encoding="utf-8"))
         if not mres["tensors_scanned"]:
             raise SystemExit(f"mirror scanned no tensor of {model_dir} (no .safetensors in the folder, or no tensor divides by GROUP)")
-        mirror_status = "FLAGGED" if mres.get("flagged") else "NO_FINDINGS"
+        mirror_status = ("FLAGGED" if mbase is not None else "MEASURED") if mres.get("flagged") else "NO_FINDINGS"
         mirror_summary = f"{mirror_status} ({len(mres['flagged'])} flagged of {mres['tensors_scanned']})"
         checks.append({
             "id": "mirror",
@@ -300,9 +308,13 @@ def audit(
             "reasons": mres["reasons"],
             "weight_summary": mres["weight_summary"],
         })
+        if mbase is not None:
+            checks[-1]["inherited"] = mres["inherited"]
+            checks[-1]["unpaired"] = mres["unpaired"]
         q = mres["quantizer"]
         reproduce.append(
             f"kestrom inspect mirror {model_dir} mirror.json none {q['bits']} {q['group']} {q['mode']} {q['runtime']}"
+            + (f" {mbase}" if mbase is not None else "")
         )
 
     if container_status == "FLAGGED" or diff_status == "FLAGGED" or mirror_status == "FLAGGED":
@@ -310,7 +322,7 @@ def audit(
     elif diff_status == "PASS" and container_status == "PASS" and mirror_status == "NO_FINDINGS":  # a SKIPPED mirror checked nothing
         verdict = "PASS"
     else:
-        verdict = "NO_FINDINGS"
+        verdict = "MEASURED" if mirror_status == "MEASURED" else "NO_FINDINGS"
     doc: dict[str, Any] = {
         "schema": "kestrom-audit-v1",
         "verdict": verdict,
@@ -322,6 +334,7 @@ def audit(
             "Tier 2 container checks detect unreferenced trailing bytes, non-zero padding, and tensor layout anomalies, and expose chat_template text for review; semantic prompt-injection classification and malware family identification are out of scope (pair with static scanners such as GGUF Radar or ModelScan).",
             "Tier 2 diff checks weight, metadata, and container changes against DECLARED.json; it does not bound model outputs.",
             "Tier 3 inspect mirror provides statistical forensic evidence for the scanned quantizer; zero flagged tensors is not a mathematical proof of backdoor absence.",
+            "Against BASE_DIR, mirror flags only what is new against the original: a weak change to a tensor already high in the original (listed as inherited) is missed; without BASE_DIR its flags are MEASURED, not a verdict.",
         ],
     }
 

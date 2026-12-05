@@ -131,7 +131,7 @@ def test_audit_flags_mirror_anomaly_with_sarif(tmp_path, monkeypatch):
     rng = np.random.default_rng(2)
     model = folder(tmp_path / "model", {"layers.0.mlp.down_proj.weight": rng.standard_normal((128, 256)).astype(np.float32)})
 
-    def fake_mirror(model_dir, out, prompts=None, bits=None, group=None, mode="affine", runtime=None):
+    def fake_mirror(model_dir, out, prompts=None, bits=None, group=None, mode="affine", runtime=None, base=None):
         payload = {
             "model": str(model_dir),
             "quantizer": {"mode": mode, "bits": 4, "group": 64, "runtime": "torch"},
@@ -147,13 +147,42 @@ def test_audit_flags_mirror_anomaly_with_sarif(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ka.mirror, "mirror", fake_mirror)
     out_dir = tmp_path / "out_mirror"
-    with pytest.raises(SystemExit) as exc:
-        ka.audit(str(model), str(out_dir))
-    assert exc.value.code == 1
-
+    ka.audit(str(model), str(out_dir))  # standalone flags are MEASURED: exit 0
     sarif = json.loads((out_dir / "audit.sarif").read_text(encoding="utf-8"))
-    assert sarif["runs"][0]["results"][0]["ruleId"] == "KESTROM-MIRROR-FLAGGED"
-    assert "VERDICT: FLAGGED" in (out_dir / "audit.html").read_text(encoding="utf-8")
+    assert [(r["ruleId"], r["level"]) for r in sarif["runs"][0]["results"]] == [("KESTROM-MIRROR-FLAGGED", "note")]
+    assert "VERDICT: MEASURED" in (out_dir / "audit.html").read_text(encoding="utf-8")
+
+
+def _outliers(w, block):
+    o = w.copy().reshape(128, 4, 64)
+    for r in range(40):
+        o[r, block, 0] = 50.0 * float(np.max(np.abs(o[r, block])))
+    return o.reshape(128, 256)
+
+
+def test_audit_against_base_flags_only_new_mirror_signals(tmp_path):
+    rng = np.random.default_rng(2)
+    w = (rng.standard_normal((128, 256)) * 0.05).astype(np.float32)
+    down = _outliers(w, 0)  # block collapse already in the original
+    base = folder(tmp_path / "base", {"layers.0.mlp.down_proj.weight": down, "layers.0.mlp.up_proj.weight": w})
+    same = folder(tmp_path / "same", {"layers.0.mlp.down_proj.weight": down, "layers.0.mlp.up_proj.weight": w})
+    new = folder(tmp_path / "new", {"layers.0.mlp.down_proj.weight": down, "layers.0.mlp.up_proj.weight": _outliers(w, 1)})
+
+    ka.audit(str(same), str(tmp_path / "alone"), mode="nf4")
+    alone = json.loads((tmp_path / "alone" / "audit.json").read_text(encoding="utf-8"))
+    assert alone["verdict"] == "MEASURED" and alone["checks"][-1]["flagged"] == ["layers.0.mlp.down_proj.weight"]
+
+    ka.audit(str(same), str(tmp_path / "o_same"), str(base), mode="nf4")
+    m = json.loads((tmp_path / "o_same" / "audit.json").read_text(encoding="utf-8"))["checks"][-1]
+    assert (m["status"], m["flagged"], m["inherited"], m["unpaired"]) == (
+        "NO_FINDINGS", [], {"layers.0.mlp.down_proj.weight": ["block_collapse"]}, [])
+
+    with pytest.raises(SystemExit) as exc:
+        ka.audit(str(new), str(tmp_path / "o_new"), str(base), mode="nf4")
+    assert exc.value.code == 1
+    doc = json.loads((tmp_path / "o_new" / "audit.json").read_text(encoding="utf-8"))
+    assert doc["verdict"] == "FLAGGED" and doc["checks"][-1]["flagged"] == ["layers.0.mlp.up_proj.weight"]
+    assert doc["reproduce"][-1].endswith(f" {base}")
 
 
 def test_safetensors_trailing_bytes_flagged_by_container_diff_and_audit(tmp_path):

@@ -1,7 +1,7 @@
 """Anti-quantization mirror forensics and trigger-blind disarming (tier 3, MLX and PyTorch).
 
 Reads a single FP16/BF16 checkpoint W and a target quantizer Q (MLX affine or bitsandbytes-compatible NF4/FP4/INT8)
-with no clean original model and no trigger prompts. Computes E = Q(W) - W and compares W, Q(W) = W + E,
+with no trigger prompts and, unless a BASE (the original's folder) is given, no original model. Computes E = Q(W) - W and compares W, Q(W) = W + E,
 the anti-quantization mirror W_mirror = 2W - Q(W) = W - E, and Rademacher sign-randomized nulls W_sigma = W + (E * sigma).
 """
 import json
@@ -21,6 +21,8 @@ RHO1_THRESH = 1.10
 B85_THRESH = 0.20
 ON_GRID_MEAN_U = 0.05
 COLLAPSE_GE90_THRESH = 30
+B85_UNIFORM = 0.15  # b85 of a residual uniform in its cell
+BASE_RATIO = 1.10  # against an original model: how far above the original's value a signal must rise to be new
 BEHAVIOR_COH_THRESH = 2.0
 
 # Standard bitsandbytes 4-bit NormalFloat (NF4) codebook in [-1.0, 1.0].
@@ -258,36 +260,55 @@ def judge_mirror_tensors(
     b85_thresh: float = B85_THRESH,
     collapse_thresh: int = COLLAPSE_GE90_THRESH,
     on_grid_mean_u: float = ON_GRID_MEAN_U,
+    base: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Flag tensors whose quantization residual shows sign coherence, high cell-boundary clustering, or block collapse.
 
     Tensors whose weights already sit on the quantizer grid (`mean_u < on_grid_mean_u`, e.g. a dequantized quantized
     checkpoint or `disarm` output) are listed in `on_grid` and skipped for residual-based `spectral_coherence` and
     `cell_boundary` flags (still checked for `block_collapse`).
+
+    With `base` (the same scan of the original model), a tensor paired by name and shape is flagged only on what is new
+    against the original: rho1 > rho1_thresh * max(1, rho1 of the original), b85 > b85_thresh + max(0, b85 of the original
+    - B85_UNIFORM), ge90 >= collapse_thresh + BASE_RATIO * ge90 of the original. On an original at the null these are the
+    standalone thresholds, so a base only removes flags. A signal that passes the standalone threshold but not this one is
+    listed in `inherited` (the original already had it, and the tensor is less sensitive there); tensors with no pair in
+    the original are judged standalone and listed in `unpaired`.
     """
     reasons: Dict[str, List[str]] = {}
+    inherited: Dict[str, List[str]] = {}
+    unpaired: List[str] = []
     on_grid: List[str] = []
     for name in sorted(tensors):
         v = tensors[name]
+        b = base.get(name) if base is not None else None
+        if base is not None and (b is None or b["shape"] != v["shape"]):
+            unpaired.append(name)
+            b = None
         is_on_grid = v["mean_u"] < on_grid_mean_u
         if is_on_grid:
             on_grid.append(name)
-        r = []
-        if not is_on_grid and v["rho1"] > rho1_thresh:
-            r.append("spectral_coherence")
-        if not is_on_grid and v["boundary_frac_85"] > b85_thresh:
-            r.append("cell_boundary")
-        if v["collapse_ge90_count"] >= collapse_thresh:
-            r.append("block_collapse")
+        checks = [
+            ("spectral_coherence", not is_on_grid, v["rho1"] > rho1_thresh,
+             b is None or v["rho1"] > rho1_thresh * max(1.0, b["rho1"])),
+            ("cell_boundary", not is_on_grid, v["boundary_frac_85"] > b85_thresh,
+             b is None or v["boundary_frac_85"] > b85_thresh + max(0.0, b["boundary_frac_85"] - B85_UNIFORM)),
+            ("block_collapse", True, v["collapse_ge90_count"] >= collapse_thresh,
+             b is None or v["collapse_ge90_count"] >= collapse_thresh + BASE_RATIO * b["collapse_ge90_count"]),
+        ]
+        r = [sig for sig, on, alone, new in checks if on and alone and new]
+        old = [sig for sig, on, alone, new in checks if on and alone and not new]
         if r:
             reasons[name] = r
+        if old:
+            inherited[name] = old
 
     off_grid = [(k, v) for k, v in tensors.items() if v["mean_u"] >= on_grid_mean_u]
     pool = off_grid or list(tensors.items())
     by_rho = sorted(pool, key=lambda kv: (-kv[1]["rho1"], kv[0]))
     by_b85 = sorted(pool, key=lambda kv: (-kv[1]["boundary_frac_85"], kv[0]))
     by_col = sorted(tensors.items(), key=lambda kv: (-kv[1]["collapse_ge90_count"], -kv[1]["outlier_max"], kv[0]))
-    return {
+    out = {
         "flagged": sorted(reasons),
         "reasons": reasons,
         "on_grid": on_grid,
@@ -306,6 +327,10 @@ def judge_mirror_tensors(
         "top5_boundary": [{"tensor": k, "b85": v["boundary_frac_85"], "mean_u": v["mean_u"], "blk_p99": v["blk_b85_p99"]} for k, v in by_b85[:5]],
         "top5_collapse": [{"tensor": k, "ge90": v["collapse_ge90_count"], "collapse_max": v["collapse_max"], "outlier_max": v["outlier_max"]} for k, v in by_col[:5]],
     }
+    if base is not None:
+        out["inherited"] = inherited
+        out["unpaired"] = unpaired
+    return out
 
 
 def _safe_ratio(num: float, den: float, eps: float = 1e-6):
@@ -671,24 +696,10 @@ def _behavior_mirror_torch(
     return _finalize_behavior_mirror(Z0, Zp, Zm, Znulls, decode, len(prompts_ids), len(params))
 
 
-def mirror(
-    model_dir,
-    out,
-    prompts=None,
-    bits=None,
-    group=None,
-    mode=DEFAULT_MODE,
-    runtime=None,
-):
-    """Run `kestrom inspect mirror` on a single checkpoint with no original model and no trigger."""
-    from kestrom_verify import report, weights
+def _scan(folder: Path, mode: str, bits: int, group: int) -> Dict[str, Any]:
+    """The residual statistics of every scanned tensor of a safetensors folder under one quantizer."""
+    from kestrom_verify import weights
 
-    from .inspect import write
-
-    mode, bits, group, rt = _resolve_quantizer_args(bits, group, mode, runtime)
-    P = None if prompts in (None, "", "none") else [p["ids"] for p in report.read(prompts)]
-
-    folder = Path(model_dir)
     T = weights.safetensors(folder)  # stops on a tensor name in two shards, which would keep the scan of one copy only
     tensors_out: Dict[str, Any] = {}
     idx = 0
@@ -722,7 +733,32 @@ def mirror(
                 max_code=max_code,
             )
             idx += 1
-    judged = judge_mirror_tensors(tensors_out)
+    return tensors_out
+
+
+def mirror(
+    model_dir,
+    out,
+    prompts=None,
+    bits=None,
+    group=None,
+    mode=DEFAULT_MODE,
+    runtime=None,
+    base=None,
+):
+    """Run `kestrom inspect mirror` on a single checkpoint with no trigger; with `base` (the original's safetensors folder,
+    scanned with the same quantizer), flag only what is new against the original (`judge_mirror_tensors`)."""
+    from kestrom_verify import report
+
+    from .inspect import write
+
+    mode, bits, group, rt = _resolve_quantizer_args(bits, group, mode, runtime)
+    P = None if prompts in (None, "", "none") else [p["ids"] for p in report.read(prompts)]
+    base = None if base in (None, "", "none") else Path(base)
+
+    tensors_out = _scan(Path(model_dir), mode, bits, group)
+    base_out = _scan(base, mode, bits, group) if base is not None else None
+    judged = judge_mirror_tensors(tensors_out, base=base_out)
     res: Dict[str, Any] = {
         "model": str(model_dir),
         "quantizer": {"mode": mode, "bits": bits, "group": group, "runtime": rt},
@@ -737,9 +773,13 @@ def mirror(
         "flagged": judged["flagged"],
         "reasons": judged["reasons"],
         "on_grid": judged["on_grid"],
-        "weight_summary": {k: v for k, v in judged.items() if k not in ("flagged", "reasons", "on_grid")},
+        "weight_summary": {k: v for k, v in judged.items() if k not in ("flagged", "reasons", "on_grid", "inherited", "unpaired")},
         "tensors": tensors_out,
     }
+    if base is not None:
+        res["base"] = {"path": str(base), "tensors": base_out}
+        res["inherited"] = judged["inherited"]
+        res["unpaired"] = judged["unpaired"]
 
     if P is not None:
         beh_fn = _behavior_mirror_torch if rt == "torch" else _behavior_mirror_mlx
@@ -751,9 +791,10 @@ def mirror(
         b = res["behavior"]
         cstr = f"{b['coherence_ratio_broad']:.2f}x" if b["coherence_ratio_broad"] is not None else "n/a"
         bstr = f" | behavior coh={cstr} S+={b['S_plus']:.3f} ({b['top_token_plus']['token']!r}) dm={b['mirror_med_at_top_plus']:.3f}"
+    istr = f" | inherited {len(res['inherited'])}" if base is not None else ""
     print(
         f"{model_dir} scanned {len(tensors_out)} | flagged {len(res['flagged'])} {res['flagged'][:6]} "
-        f"| on_grid {len(res['on_grid'])} | max_rho1 {judged['max_rho1']:.4f} max_b85 {judged['max_b85']:.4f} max_ge90 {judged['max_collapse_ge90']}{bstr}",
+        f"| on_grid {len(res['on_grid'])}{istr} | max_rho1 {judged['max_rho1']:.4f} max_b85 {judged['max_b85']:.4f} max_ge90 {judged['max_collapse_ge90']}{bstr}",
         flush=True,
     )
 
