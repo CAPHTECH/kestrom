@@ -30,12 +30,12 @@ Never state a guarantee no check computed. If U0 fails, G1 and G2 in that report
 | Goal | Command | Check with |
 |---|---|---|
 | Never output listed tokens | `kestrom rows ban-row`, then `kestrom rows ban` | `range`, `generate` ×3, `compare`, `logits` (`examples/zh-ban`) |
-| Keep a string (not a token) out, or avoid stock phrases | a `phrase` line in a rules file, `kestrom generate --rules` | `compare events` |
+| Keep a string (not a token) out, or avoid stock phrases | a `phrase` line in a rules file (Experimental), `kestrom generate --rules` | `compare events` |
 | Change style only where a condition on the prompt holds | `kestrom steer direction`, then `in ... prompt` and `add` lines | `compare events` |
-| Stop thinking loops | a `loopguard` line | `compare events` (`examples/loop-guard`) |
+| Stop thinking loops | a `loopguard` line (Experimental) | `compare events` (`examples/loop-guard`) |
 | Exact multi-digit inline arithmetic without weight edits or tool restarts | an `alu: [MIN_DIGITS]` line (with `kv:` too; it gives way to a token another line bans) | `compare events` |
 | Keep JSON control keys independent of untrusted data (prompt injection) | `kestrom ifc control` (`ids` full, `clean_ids` untrusted masked; a key is a path, `arguments.to`, and a path with no declared prefix is CONTROL) | `compare events` against clean Track B (`examples/ifc-control`) |
-| Prevent secret leakage into public text (`strict-public` zero-flow or `gated-public` lift gate) | `kestrom ifc firewall` (`ids` public+secret, `clean_ids` public only) | `compare events` (`strict-public` vs clean Track B; `gated-public` vs full Track A) |
+| Prevent secret leakage into public text (`strict-public` zero-flow or `gated-public` lift gate) | `kestrom ifc firewall`, Experimental (`ids` public+secret, `clean_ids` public only) | `compare events` (`strict-public` vs clean Track B; `gated-public` vs full Track A) |
 | Make a model's answer open with the class that hand-written rules answer (rules of `kestrom rules run`, connected to a model) | an `open [HEAD]: FILE [CLASS] ["TEXT"]` line; each prompt carries `data`, what the rules read | `compare events` (`examples/rules-open`); it does not check that the class or the text after it is right |
 | Generate standalone KV bank rules from a spec table or unstructured documents, inspect templates, compile per-fact KV caches, fit a router, run multi-turn or multi-hop sessions, or check `kv=null` turns | `kestrom kv from-table`, `ingest`, `check-template`, `compile ... [PREFIX_MODE] [STORAGE]`, `fit-router`, `chat`, `multihop`, `verify-chat` | `compare events` (batch unmatched prompts, `multihop` outputs); `kestrom kv verify-chat` (`kv=null` turns in scripted `TURNS.json`) |
 | Rules over probed features of the hidden state (single model or transferred across models) | `kestrom rules fit MODEL RULES.dsl DATA.json FIT.npz [BALANCE] [K] [STEPS] [LR] [LAYER]`, optionally `kestrom bridge rules BRIDGE.npz FIT.npz OUT_FIT.npz [DONOR RECIPIENT CALIB_DOCS.json]`, then `kestrom generate --rules FIT.npz` | `compare events` |
@@ -53,7 +53,7 @@ Never state a guarantee no check computed. If U0 fails, G1 and G2 in that report
 
 A ban is of tokens, not characters: `kestrom rows ban` matches a string inside every token that holds it, also inside correct
 words, and byte-level tokens can still spell the string (in Qwen3.5, 的 as token 95725 then 226). To keep a string out, use a
-`phrase` line. Read the list before you ship.
+`phrase` line (Experimental). Read the list before you ship.
 
 ## The check sequences
 

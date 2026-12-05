@@ -73,10 +73,10 @@ a name in an h1 line: declared by an `in` line, or else read by a probe (by run,
                                              "direction": kestrom find direction or kestrom steer direction), added to LAYER's
                                              output at those positions (also over the prompt). Its units read only `in` inputs: a
                                              probe reads the last layer, which a layer's output comes before
-  phrase: TEXT                               once TEXT is complete in the output, the decoding goes back to the token where it starts,
+  phrase: TEXT                               Experimental. Once TEXT is complete in the output, the decoding goes back to the token where it starts,
                                              bans that token there and goes on (the Antislop sampler, arXiv 2510.15061; at most 20
                                              times at one position)
-  loopguard: [WINDOW]                        at the first copy in the thinking (the last WINDOW tokens, 512 unless given, at least 16, made of
+  loopguard: [WINDOW]                        Experimental. At the first copy in the thinking (the last WINDOW tokens, 512 unless given, at least 16, made of
                                              16-token pieces that all occurred earlier), the decoding goes back to its start and from
                                              there to </think> completes no 16-token piece the output already holds (kestrom.loopguard)
   open [HEAD]: FILE [CLASS] ["TEXT"]         the output opens with a class and a line feed: the class that the rules of FILE (rules of

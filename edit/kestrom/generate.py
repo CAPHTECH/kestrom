@@ -1,6 +1,6 @@
 """Greedy decoding (MLX) with the inference-time edits of a rules file (python -m pydoc kestrom.rules): logits edited where a rule
-fires, directions added to layers where a condition on the prompt or the output holds, listed phrases backed out of, a loop in the
-thinking stopped, the answer opened with the class that rules of their own answer for the prompt (and the thinking with a text that holds it). Every output records its events, the positions where an edit acted; before the first one the decoding is the
+fires, directions added to layers where a condition on the prompt or the output holds, listed phrases backed out of and a loop in the
+thinking stopped (both Experimental), the answer opened with the class that rules of their own answer for the prompt (and the thinking with a text that holds it). Every output records its events, the positions where an edit acted; before the first one the decoding is the
 original's, so check it with kestrom-verify compare events against two runs of the unchanged model (kestrom-verify generate mlx).
   kestrom generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--rdepth RDEPTH.npz] [--max-tokens N]
   --rules          the rules: a .dsl file, or a fit of kestrom rules fit when they read probed features
