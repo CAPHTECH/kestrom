@@ -20,6 +20,8 @@ and `approved`):
 2. `kestrom ifc control` runs twin-track decoding (`out/ifc.jsonl`, using `fast` single-track lazy switching by default; pass `audit` after `192` to also run Track A during control spans and record `control_override` events).
 3. `kestrom-verify compare events` checks `out/ifc.jsonl` against `out/clean1.jsonl` and `out/clean2.jsonl`, writing `out/report.json`.
 
-Put control keys before data keys so `G2` covers every control token. If a control key appears after a data key without `ISOLATE_B`,
+A key is a path: `arguments.to` declares `to` inside the object under the top-level `arguments`, and a path with no declared prefix is
+CONTROL. Put control keys before data keys, and control paths under an undeclared parent (below a data key the object's syntax comes
+from Track A), so `G2` covers every control token. If a control key appears after a data key without `ISOLATE_B`,
 Track B reads the generated data tokens (an indirect channel). `compare events` checks agreement with clean Track B before the first
 DATA position; it does not check that the `summary` text is faithful.
