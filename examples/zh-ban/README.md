@@ -15,7 +15,7 @@ prompt; `logits` U0 and G1 for every sequence. Rebuild any of them and compare w
 How the row was made: `kestrom rows ban-row` on the model's own answers, so that a banned logit is at most -100 at every answer position
 measured (it reads the input of the output layer; the second half of the answers is held out). How the list was made: (1) 21,601 tokens holding a han
 character outside JIS X 0213, and (2) 3,850 tokens of Chinese words: tokens seen at least 20 times in Chinese Wikipedia articles and
-at most 1/100 as often in Japanese ones (general articles plus medical ones), less 12 that read as Japanese. Some of these tokens also occur inside correct Japanese words
+at most 1/100 as often in Japanese ones (general articles plus medical ones), less 15 that read as Japanese (`EXCLUDE` in `list.py`). Some of these tokens also occur inside correct Japanese words
 (両性具有 came out as 両性具 6 times in 300 answers); read the list before you ship a model.
 
 Another model's list: `list.py` makes it from that model's tokenizer by the same rules, on the same two Wikipedia shards

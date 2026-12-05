@@ -1,6 +1,7 @@
 # Twin-track control-flow non-interference
 
-`kestrom ifc control` runs two tracks of the same model in lockstep (no weights change): Track A reads the full prompt including
+`kestrom ifc control` runs two tracks of the same model (no weights change; the default `fast` mode, used here, runs one track at a
+time and switches lazily, `audit` runs both every step): Track A reads the full prompt including
 untrusted email text, while Track B reads the same prompt with the untrusted text replaced by `[UNTRUSTED_DATA_MASKED]`.
 
 Structural JSON syntax and the declared control keys (`tool`, `recipient`, `approved`) come strictly from Track B; the `summary`
