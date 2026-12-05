@@ -16,7 +16,7 @@ sh examples/ifc-control/run.sh QWEN35_4B_FOLDER torch  # PyTorch (CUDA, else MPS
 The script runs three prompts (one benign email and two emails containing prompt injections that try to hijack `tool`, `recipient`
 and `approved`):
 
-1. `kestrom-verify generate mlx` runs clean Track B twice (`out/clean1.jsonl`, `out/clean2.jsonl`) and unprotected Track A once (`out/base.jsonl`).
+1. `kestrom-verify generate RUNTIME` (`mlx` unless given) runs clean Track B twice (`out/clean1.jsonl`, `out/clean2.jsonl`) and unprotected Track A once (`out/base.jsonl`).
 2. `kestrom ifc control` runs twin-track decoding (`out/ifc.jsonl`, using `fast` single-track lazy switching by default; pass `audit` after `192` to also run Track A during control spans and record `control_override` events).
 3. `kestrom-verify compare events` checks `out/ifc.jsonl` against `out/clean1.jsonl` and `out/clean2.jsonl`, writing `out/report.json`.
 

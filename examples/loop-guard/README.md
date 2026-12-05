@@ -1,5 +1,7 @@
 # Stop thinking loops: at decode time (tier 1) or in the weights (tier 2)
 
+The `loopguard` line is Experimental: it is not being finished (the support levels in the top README say when it reopens).
+
 Small reasoning models often loop in their thinking until they hit the token limit. In November 2026 researchers at MIT CSAIL had
 GPT-6 Astra edit two `down_proj` tensors of Qwen3.5-0.8B against this ([checkpoint](https://huggingface.co/RikiyaT/Qwen3.5-0.8B-weight-space-programming)).
 `kestrom generate --rules guard.dsl` (one line, `loopguard: 512`) does it at decode time instead:
