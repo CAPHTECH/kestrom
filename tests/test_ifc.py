@@ -224,9 +224,11 @@ def test_control_key_paths_separate_nested_values_and_verify(tmp_path: Path):
     assert not pol.crosses_into_control(pre + '"to": "a@x.example", "body": "hi', '"}}')
     assert pol.crosses_into_control(pre + '"to": "a@x.example", "body": "hi', '", "to": "evil@x.example')
     assert pol.crosses_into_control(pre + '"to": "a@x.example", "body": "hi', '"}, "name": "export')
-    both = JsonKeyRegionPolicy(("arguments.to",), ("arguments",))  # the longest declared prefix decides
-    assert both.classify('{"arguments": {"to": "') == (CONTROL, "arguments.to")
-    assert both.classify('{"arguments": {"to": "a@x.example", "cc": "') == (DATA, "arguments")
+    with pytest.raises(ValueError, match="below a data key"):  # its object's syntax would come from Track A
+        JsonKeyRegionPolicy(("arguments.to",), ("arguments",))
+    inner = JsonKeyRegionPolicy(("arguments",), ("arguments.body",))  # a data path below a control key: the longest prefix decides
+    assert inner.classify('{"arguments": {"to": "') == (CONTROL, "arguments")
+    assert inner.classify('{"arguments": {"to": "a@x.example", "body": "') == (DATA, "arguments.body")
     flat = JsonKeyRegionPolicy(("name",), ("arguments",))  # no path declared: the object under a key is one region, as before
     assert flat.classify('{"name": "send_email", "arguments": {"to": "a@x.example", ') == (DATA, "arguments")
     assert not flat.crosses_into_control('{"name": "send_email", "arguments": {"to": "a@x.example', '", "body": "hi')
