@@ -111,8 +111,11 @@ a name in an h1 line: declared by an `in` line, or else read by a probe (by run,
                                              text ends with `<lhs> <op> <rhs> =` (at least MIN_DIGITS digits on either side, 4 unless
                                              given, or 3x3+ multiplication), injects the exact BPE-aligned integer tokens and records
                                              each injected position as an event; leaves unmatched outputs bit-identical (zero weight edits).
-                                             Not where the lhs continues a number or an expression (a digit, letter, `.` or `,` right
-                                             before it, or an operator or `(`), nor where the tokens do not spell the value after the
+                                             Both numbers are bare digits (`1,234` grouping allowed) and the `=` follows the rhs: not
+                                             `$1,234 + $5,678 =`, `1234 USD + 5678 USD =`, `**1,234** + **5,678** =` or `(1234 + 5678) =`
+                                             (a currency sign, unit or markup before the rhs or after a number, a `)` before the `=`).
+                                             Not where the lhs continues a number or an expression (a digit, letter, `_`, `.` or `,` right
+                                             before it, or an operator or `(`; so `a + b + c =` does not fire), nor where the tokens do not spell the value after the
                                              text; a token another line bans is not taken, and that firing is given up. OUT records
                                              "alu" as a list of `{position, expr, injected}` firings whose whole value the output holds. One alu line at most
 """

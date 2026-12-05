@@ -37,7 +37,7 @@ ALU_BEFORE = tuple("+-−*×/÷^%(")  # an lhs after one of these is part of a l
 
 def match_inline_alu(text, min_digits):
     """If `text` ends with a qualifying multi-digit `<lhs> <op> <rhs> =` expression, return `(expr, inject_str)` else `(None, None)`:
-    not where the lhs continues a number (a digit, a letter, `.` or `,` before it) or an expression (an operator or `(` before it)."""
+    not where the lhs continues a number (a digit, a letter, `_`, `.` or `,` before it) or an expression (an operator or `(` before it)."""
     m = INLINE_ALU_RE.search(text)
     if not m or text[:m.start()].rstrip()[-1:] in ALU_BEFORE:
         return None, None

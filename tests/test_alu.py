@@ -43,6 +43,11 @@ def test_match_inline_alu_triggers_and_outside():
         assert generate.match_inline_alu(text, 4) == (None, None), text
     assert generate.match_inline_alu("1000 + 2000 = 3000 + 4000 =", 4) == ("3000+4000", " 7000")  # after an = sign: a new expression
 
+    # Bare numbers only, as the help says: a sign, unit or markup around the rhs or after a number, or a `)` before `=`
+    for text in ("$1,234 + $5,678 =", "1234 USD + 5678 USD =", "**1,234** + **5,678** =", "(1234 + 5678) =", "x_1234 + 5678 ="):
+        assert generate.match_inline_alu(text, 4) == (None, None), text
+    assert generate.match_inline_alu("$1,234 + 5,678 =", 4) == ("1234+5678", " 6912")  # a sign before the lhs only
+
 
 def test_alu_processor_injects_and_gives_way_to_a_ban():
     mx = pytest.importorskip("mlx.core")
