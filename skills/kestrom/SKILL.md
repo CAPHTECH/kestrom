@@ -8,7 +8,7 @@ description: Use Kestrom to edit a language model inside a range and check the e
 Two packages. `kestrom-verify` (`verify/`, Apache-2.0) is the checker: it reads two models and their outputs and writes a report.
 `kestrom` (`edit/`, PolyForm or a commercial license) holds the editing tools. Help is in each module's docstring:
 `kestrom-verify` and `kestrom` with no arguments, `kestrom <command> --help`, `python -m pydoc kestrom.<module>` (generate, kv, ifc, rules, steer, loopguard, rows,
-trigger, find, mlp, units, train, inspect, audit, rdepth). Read the help of a command before running it; this skill is a map, not the reference.
+trigger, find, mlp, units, train, inspect, audit, rdepth, kb, serve). Read the help of a command before running it; this skill is a map, not the reference.
 
 Install the Apache-2.0 checker from PyPI (`pip install "kestrom-verify[mlx]"` or `"kestrom-verify[torch]"` / `"kestrom-verify[gguf]"`), or install both packages from a clone: `pip install ./verify[mlx] ./edit[mlx]` (`./verify[torch] ./edit[torch]` for PyTorch/CUDA, supported by `kestrom-verify`, `kestrom ifc`, `kestrom bridge`, `kestrom inspect mirror`/`disarm`, and `kestrom audit`). Without installing, from the
 repository root: `PYTHONPATH=verify:edit python3 -m kestrom_verify ...` and `PYTHONPATH=verify:edit python3 -m kestrom ...`.
@@ -34,6 +34,8 @@ Never state a guarantee no check computed. If U0 fails, G1 and G2 in that report
 | Change style only where a condition on the prompt holds | `kestrom steer direction`, then `in ... prompt` and `add` lines | `compare events` |
 | Pick one of a closed set of options (with an abstention option) by rules, a probe, a one-token readout ($K \le 8$), a shortlist then readout, or a trained encoder | `kestrom decision {inspect, run}` (Experimental) | Nothing: `probability` is always null; accuracy is not checked |
 | Run an external deterministic engine only for the prompts a gate activates, leaving the rest as the original | `kestrom generate --sidecar CONFIG.json` (Experimental; the config is trusted, its `plugin` and `command` run as code; `gate.mode` required by the built-in adapter; the process's request and response are in `docs/sidecar-exec.md`) | `compare events` (bypassed prompts have no event) |
+| Build/query a hybrid knowledge pack (`md`, CSV/TSV/JSON tables, exact-Fraction `.rule.yaml` rules) with deterministic post-retrieval graph resolution | `kestrom kb {index, query, eval-rule}` (Experimental; see `docs/kb-serve.md`) | Nothing: retrieval, extraction, and answer accuracy are not checked |
+| Serve an OpenAI-compatible KB gateway (`/v1/chat/completions`) fronting an upstream LLM with 3-band gating (`bypass` forwards parsed-equivalent JSON without prompt modification; `--upstream-model` rewrites `model` only) | `kestrom serve KB_DIR UPSTREAM_URL` (Experimental; see `docs/kb-serve.md`) | Nothing: retrieval, extraction, and answer accuracy are not checked |
 | Stop thinking loops | a `loopguard` line (Experimental) | `compare events` (`examples/loop-guard`) |
 | Exact multi-digit inline arithmetic without weight edits or tool restarts | an `alu: [MIN_DIGITS]` line (with `kv:` too; it gives way to a token another line bans) | `compare events` |
 | Keep JSON control keys independent of untrusted data (prompt injection) | `kestrom ifc control` (`ids` full, `clean_ids` untrusted masked; a key is a path, `arguments.to`, and a path with no declared prefix is CONTROL) | `compare events` against clean Track B (`examples/ifc-control`) |

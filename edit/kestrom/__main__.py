@@ -45,6 +45,9 @@ Supported commands (enterprise / audit / runtime):
 Experimental commands (research / reproduction):
   decision {inspect, run} ...                           closed-choice Decision Readout & multi-backend routing (rules, probe,
                                                         readout_1tok, two_stage_readout, encoder_student)
+  kb {index, query, eval-rule} ...                      zero-training knowledge pack indexing (docs/tables/rules), graph resolution,
+                                                        and exact Fraction rule evaluation
+  serve KB_DIR UPSTREAM_URL ...                         OpenAI-compatible Knowledge Gateway server in front of llama-server / mlx_lm.server
   generate --sidecar CONFIG.json                        an external engine run for the prompts a gate activates (its config
                                                         is run as code)
   ifc firewall ...                                      twin-track decoding against secret leakage (tier 1)
@@ -66,7 +69,7 @@ Experimental commands (research / reproduction):
 A command that reads the tensors of a folder of safetensors by name stops on a name in two shards (which copy is the model's?).
 kestrom COMMAND --help prints the help of its module; every module's docstring has the details (python -m pydoc kestrom.generate, kestrom.kv, kestrom.bridge, kestrom.ifc, kestrom.rules, kestrom.steer, kestrom.loopguard,
 kestrom.rows, kestrom.trigger, kestrom.find, kestrom.mlp,
-kestrom.units, kestrom.train, kestrom.inspect, kestrom.mirror, kestrom.audit, kestrom.rdepth, kestrom.decision, kestrom.sidecar)."""
+kestrom.units, kestrom.train, kestrom.inspect, kestrom.mirror, kestrom.audit, kestrom.rdepth, kestrom.decision, kestrom.sidecar, kestrom.kb, kestrom.serve)."""
 import importlib
 import sys
 
@@ -87,6 +90,8 @@ COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile"
                                     "mirror": "mirror:mirror", "disarm": "mirror:disarm"}),
             "rdepth": ("rdepth", {"fit": "fit", "inspect": "inspect"}),
             "decision": ("decision", {"inspect": "inspect_cli", "run": "run_cli"}),
+            "kb": ("kb", {"index": "index_cli", "query": "query_cli", "eval-rule": "eval_rule_cli"}),
+            "serve": ("serve", "serve_cli"),
             "audit": ("audit", "audit")}
 
 

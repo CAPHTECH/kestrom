@@ -1,0 +1,919 @@
+"""NumPy-only tests for kestrom.kb and kestrom.serve (indexing, graph resolution, rule eval, OpenAI gateway)."""
+from __future__ import annotations
+
+import ast
+import http.server
+import json
+import socketserver
+import threading
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from kestrom import kb, serve
+
+
+def _write_sample_kb(root: Path) -> None:
+    (root / "docs").mkdir(parents=True, exist_ok=True)
+    (root / "tables").mkdir(parents=True, exist_ok=True)
+    (root / "rules").mkdir(parents=True, exist_ok=True)
+
+    (root / "docs" / "core.md").write_text(
+        "---\n"
+        "id: company_core\n"
+        "title: 社内共通ポリシー\n"
+        "always_include: true\n"
+        "---\n"
+        "社内規程の数値は必ず規定表を根拠とし、推測で補わないこと。\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "remote_v1.md").write_text(
+        "---\n"
+        "id: remote_work_v1\n"
+        "title: リモートワーク規程 v1\n"
+        "---\n"
+        "リモートワークの上限は週2日、月額手当は3000円です。\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "remote_v2.md").write_text(
+        "---\n"
+        "id: remote_work_v2\n"
+        "title: リモートワーク規程 v2\n"
+        "supersedes: remote_work_v1\n"
+        "valid_from: \"2026-01-01\"\n"
+        "---\n"
+        "改訂後のリモートワーク上限は週4日、月額手当は5000円です。\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "remote_exception.md").write_text(
+        "---\n"
+        "id: remote_work_exc\n"
+        "title: 育児・介護リモートワーク特例\n"
+        "exception_of: remote_work_v2\n"
+        "---\n"
+        "育児または介護の対象者はフルリモート（週5日）が可能で、月額手当は8000円です。\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "expired.md").write_text(
+        "---\n"
+        "id: campaign_2025\n"
+        "title: 2025年末キャンペーン\n"
+        "valid_until: \"2025-12-31\"\n"
+        "---\n"
+        "期間限定ポイント還元キャンペーン（2025年終了）。\n",
+        encoding="utf-8",
+    )
+    (root / "tables" / "equipment.csv").write_text(
+        "floor,tenant,hours,ac_kw\n"
+        "3F,桜コンサルティング,09:00-18:00,18\n"
+        "9F,サーバー室,24時間,6\n",
+        encoding="utf-8",
+    )
+    (root / "tables" / "equipment.meta.json").write_text(
+        json.dumps({"id": "equipment_specs", "title": "ビル設備定格表"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (root / "rules" / "shipping.rule.json").write_text(
+        json.dumps(
+            {
+                "id": "shipping_fee_rule",
+                "title": "配送料計算ルール",
+                "kind": "rule",
+                "clause": "配送規定第4条",
+                "description": "地域区分・重量・会員種別・購入金額から配送料を計算する。",
+                "inputs": {
+                    "region": {
+                        "type": "enum",
+                        "description": "配送地域",
+                        "choices": ["本州", "北海道・沖縄"],
+                        "aliases": {"東京": "本州", "大阪": "本州", "沖縄": "北海道・沖縄"},
+                    },
+                    "weight_kg": {"type": "number", "description": "重量(kg)", "unit": "kg"},
+                    "member": {
+                        "type": "enum",
+                        "description": "会員区分",
+                        "choices": ["一般", "プレミアム"],
+                        "default": "一般",
+                    },
+                    "order_yen": {"type": "int", "description": "購入金額(円)", "default": 0},
+                },
+                "tables": {
+                    "base_fee": {
+                        "key": "weight_kg",
+                        "rows": [
+                            {"hi": 5, "hi_incl": True, "value": "600 if region == '本州' else 1200", "clause": "別表1(5kg以下)"},
+                            {"lo": 5, "lo_incl": False, "value": "1000 if region == '本州' else 1800", "clause": "別表1(5kg超)"},
+                        ],
+                    }
+                },
+                "defs": {
+                    "discount_rate": {
+                        "expr": "0.5 if member == 'プレミアム' else 0",
+                        "clause": "第4条2項(プレミアム半額)",
+                    },
+                    "raw_fee": {
+                        "expr": "0 if order_yen >= 10000 else round_down(base_fee * (1 - discount_rate), 10)",
+                        "clause": "第4条3項(1万円以上無料)",
+                    },
+                },
+                "outputs": {
+                    "shipping_fee_yen": {"expr": "raw_fee"},
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_build_index_incremental_and_graph_resolution(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    db_path = tmp_path / "kb.sqlite"
+    _write_sample_kb(kb_dir)
+
+    rep1 = kb.build_index(kb_dir, db_path, use_dense=False)
+    assert rep1["added"] == 7
+    assert rep1["updated"] == 0
+    assert rep1["removed"] == 0
+
+    rep2 = kb.build_index(kb_dir, db_path, use_dense=False)
+    assert rep2["added"] == 0
+    assert rep2["unchanged"] == 7
+
+    # Supersedes chain + exception_of attachment
+    res_remote = kb.query_kb(db_path, "リモートワークの上限と月額手当は？", as_of="2026-12-06")
+    assert res_remote["band"] != "bypass"
+    hit_ids = [h["doc_id"] for h in res_remote["hits"]]
+    assert "remote_work_v2" in hit_ids
+    assert "remote_work_v1" not in hit_ids
+    assert "remote_work_exc" in hit_ids
+    core_ids = [c["doc_id"] for c in res_remote["core_docs"]]
+    assert "company_core" in core_ids
+
+    # Expired document filtered out
+    res_exp = kb.query_kb(db_path, "期間限定ポイント還元キャンペーン", as_of="2026-12-06")
+    assert all(h["doc_id"] != "campaign_2025" for h in res_exp["hits"])
+
+    # Table row extraction
+    res_tbl = kb.query_kb(db_path, "9F サーバー室の空調定格は？", as_of="2026-12-06")
+    tbl_hits = [h for h in res_tbl["hits"] if h["doc_id"] == "equipment_specs"]
+    assert tbl_hits
+    assert any(r["floor"] == "9F" and r["ac_kw"] == "6" for r in tbl_hits[0]["rows"])
+
+    # Incremental update: add v3 superseding v2, delete expired.md
+    (kb_dir / "docs" / "remote_v3.md").write_text(
+        "---\n"
+        "id: remote_work_v3\n"
+        "title: リモートワーク規程 v3\n"
+        "supersedes: remote_work_v2\n"
+        "---\n"
+        "最新改訂により月額手当は7500円です。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "docs" / "expired.md").unlink()
+    rep3 = kb.build_index(kb_dir, db_path, use_dense=False)
+    assert rep3["added"] == 1
+    assert rep3["removed"] == 1
+    assert rep3["unchanged"] == 6
+
+    res_v3 = kb.query_kb(db_path, "リモートワークの手当は？", as_of="2026-12-06")
+    v3_ids = [h["doc_id"] for h in res_v3["hits"]]
+    assert "remote_work_v3" in v3_ids
+    assert "remote_work_v2" not in v3_ids
+    assert "remote_work_v1" not in v3_ids
+
+
+def test_deterministic_rule_eval_and_ast_safety(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    _write_sample_kb(kb_dir)
+    rule = kb.load_structured(kb_dir / "rules" / "shipping.rule.json")
+
+    # Alias + NFKC enum + Fraction arithmetic
+    out_ok = kb.eval_rule(rule, {"region": "東京", "weight_kg": "6.5kg", "member": "プレミアム", "order_yen": 5000})
+    assert out_ok["status"] == "ok"
+    assert out_ok["inputs"]["region"] == "本州"
+    assert out_ok["outputs"]["shipping_fee_yen"] == 500
+    assert "別表1(5kg超)" in out_ok["matched_clauses"]
+    assert "配送規定第4条" in out_ok["matched_clauses"]
+    assert out_ok["applied_clauses"] == out_ok["matched_clauses"]
+    assert "第4条2項(プレミアム半額)" in out_ok["evaluated_clauses"]
+
+    # Free shipping threshold
+    out_free = kb.eval_rule(rule, {"region": "沖縄", "weight_kg": 8, "order_yen": 12000})
+    assert out_free["status"] == "ok"
+    assert out_free["outputs"]["shipping_fee_yen"] == 0
+
+    # Missing required inputs
+    out_miss = kb.eval_rule(rule, {"member": "一般"})
+    assert out_miss["status"] == "missing_inputs"
+    assert set(out_miss["missing"]) == {"region", "weight_kg"}
+
+    # Safe expression calculator and disallowed AST rejection
+    assert kb.eval_safe_expr("round_up(125 * 1.1, 10)") == 140
+    with pytest.raises(kb.RuleError):
+        kb.eval_safe_expr("__import__('os').system('echo bad')")
+
+
+def test_fallback_yaml_parser_handles_nested_rules() -> None:
+    yaml_text = """
+id: fee_rule
+title: テスト料金規則
+kind: rule
+tags: [billing, test]
+inputs:
+  region:
+    type: enum
+    choices: [A, B]
+  amount:
+    type: int
+outputs:
+  total:
+    expr: "amount + (100 if region == 'A' else 200)"
+"""
+    parsed = kb._fallback_yaml_load(yaml_text)
+    assert parsed["id"] == "fee_rule"
+    assert parsed["tags"] == ["billing", "test"]
+    assert parsed["inputs"]["region"]["choices"] == ["A", "B"]
+    res = kb.eval_rule(parsed, {"region": "A", "amount": 500})
+    assert res["status"] == "ok"
+    assert res["outputs"]["total"] == 600
+
+
+def test_openai_gateway_serve_e2e_with_mock_upstream(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    _write_sample_kb(kb_dir)
+    captured_requests: list[dict] = []
+
+    class MockUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured_requests.append(payload)
+
+            if payload.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunk = {"id": "c1", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "stream-ok"}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                self.wfile.flush()
+                return
+
+            first_msg = payload["messages"][0]["content"]
+            if "Extract input values for the rule" in first_msg:
+                if "7kg" in first_msg:
+                    reply = '<think>extracting</think>\n{"region": "東京", "weight_kg": 7, "member": "プレミアム", "order_yen": 3000}'
+                else:
+                    reply = '{"region": null, "weight_kg": null}'
+            else:
+                reply = f"SYS_LEN={len(first_msg)} HAS_RULE_CALC={'[RULE_CALC_RESULT' in first_msg}"
+            body = json.dumps(
+                {
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion",
+                    "model": payload.get("model", "mock"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class MockServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    up = MockServer(("127.0.0.1", 0), MockUpstream)
+    up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+    up_thread.start()
+    up_port = up.server_address[1]
+
+    state = serve.GatewayState(
+        kb_dir,
+        f"http://127.0.0.1:{up_port}",
+        model_name="qwen4-kb",
+        use_dense=False,
+        enable_kb_api=True,
+    )
+    gw, _gw_thread, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=False)
+    gw_port = gw.server_address[1]
+    base = f"http://127.0.0.1:{gw_port}"
+
+    def _req(method: str, path: str, body: dict | None = None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        hdrs = {"Content-Type": "application/json"} if body is not None else {}
+        r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8")
+
+    try:
+        st, _, raw = _req("GET", "/health")
+        assert st == 200
+        health_payload = json.loads(raw)
+        assert health_payload["total_docs"] == 7
+        assert "kb_dir" not in health_payload
+        assert "db_path" not in health_payload
+
+        st, _, raw = _req("GET", "/v1/models")
+        assert st == 200
+        assert json.loads(raw)["data"][0]["id"] == "qwen4-kb"
+
+        # 1. Bypass on out-of-scope query (forwards unmodified)
+        captured_requests.clear()
+        st, hdrs, raw = _req(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "qwen4-kb", "messages": [{"role": "user", "content": "Write quicksort in Python."}]},
+        )
+        assert st == 200
+        assert hdrs.get("x-kestrom-kb-band") == "bypass"
+        assert len(captured_requests) == 1
+        assert captured_requests[0]["messages"] == [{"role": "user", "content": "Write quicksort in Python."}]
+
+        # 2. Structured rule 1-shot extraction + deterministic calc
+        captured_requests.clear()
+        st, hdrs, raw = _req(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "qwen4-kb",
+                "messages": [{"role": "user", "content": "東京に7kgの荷物をプレミアム会員・注文3000円で送る配送料計算ルールを教えて"}],
+            },
+        )
+        assert st == 200
+        assert hdrs.get("x-kestrom-kb-band") in ("soft", "strong")
+        assert hdrs.get("x-kestrom-kb-calc") == "ok"
+        assert "shipping_fee_rule" in (hdrs.get("x-kestrom-kb-docs") or "")
+        assert len(captured_requests) == 2  # 1-shot extraction + final generation
+        extract_req_msg = captured_requests[0]["messages"][0]["content"]
+        assert '"default"' not in extract_req_msg
+        final_sys = captured_requests[-1]["messages"][0]["content"]
+        assert "[RULE_CALC_RESULT" in final_sys
+        assert '"shipping_fee_yen": 500' in final_sys
+        assert '"input_grounding"' in final_sys
+
+        # 3. Missing inputs case
+        captured_requests.clear()
+        st, hdrs, _ = _req(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "qwen4-kb", "messages": [{"role": "user", "content": "配送料計算ルールで送料を出して"}]},
+        )
+        assert st == 200
+        assert hdrs.get("x-kestrom-kb-calc") == "missing_inputs"
+        assert "[MISSING_RULE_INPUTS" in captured_requests[-1]["messages"][0]["content"]
+
+        # 4. SSE streaming
+        st, hdrs, raw = _req(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "qwen4-kb", "stream": True, "messages": [{"role": "user", "content": "リモートワークの上限は？"}]},
+        )
+        assert st == 200
+        assert "stream-ok" in raw
+
+        # 5. Live update + /kb/reindex
+        (kb_dir / "docs" / "remote_v3.md").write_text(
+            "---\nid: remote_work_v3\ntitle: リモートワーク規程 v3\nsupersedes: remote_work_v2\n---\n最新手当は9000円です。\n",
+            encoding="utf-8",
+        )
+        st, _, raw = _req("POST", "/kb/reindex", {})
+        assert st == 200
+        assert json.loads(raw)["added"] == 1
+        st, _, qraw = _req("POST", "/kb/query", {"question": "リモートワークの手当は？"})
+        assert any(h["doc_id"] == "remote_work_v3" for h in json.loads(qraw)["hits"])
+    finally:
+        stop_ev.set()
+        gw.shutdown()
+        gw.server_close()
+        up.shutdown()
+        up.server_close()
+
+
+def test_fts5_integrity_incremental_parity_and_unsupported_removal(tmp_path: Path) -> None:
+    import sqlite3
+
+    kb_dir = tmp_path / "kb"
+    inc_db = tmp_path / "inc.sqlite"
+    fresh_db = tmp_path / "fresh.sqlite"
+    _write_sample_kb(kb_dir)
+
+    kb.build_index(kb_dir, inc_db, use_dense=False)
+    kb.check_integrity(inc_db)
+
+    # Modify one doc, delete another, add another, and change extension of another
+    (kb_dir / "docs" / "remote_v2.md").write_text(
+        "---\nid: remote_work_v2\ntitle: リモートワーク規程 v2\nsupersedes: remote_work_v1\nvalid_from: \"2026-01-01\"\n---\n更新版の上限は週3日、手当は6000円です。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "docs" / "expired.md").unlink()
+    (kb_dir / "docs" / "extra.md").write_text(
+        "---\nid: extra_policy\ntitle: 追加ポリシー\n---\n社内Wi-Fiパスワードは毎月更新されます。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "docs" / "remote_v1.md").rename(kb_dir / "docs" / "remote_v1.bak")
+
+    rep = kb.build_index(kb_dir, inc_db, use_dense=False)
+    assert rep["updated"] == 1
+    assert rep["removed"] == 2
+    assert rep["added"] == 1
+    kb.check_integrity(inc_db)
+
+    kb.build_index(kb_dir, fresh_db, use_dense=False)
+    for table, cols in [
+        ("documents", "doc_id, rel_path, sha256, kind, title, body, meta_json"),
+        ("chunks", "doc_id, chunk_idx, text, fts_tokens"),
+        ("edges", "src_id, dst_id, edge_type"),
+        ("table_rows", "doc_id, row_idx, row_json, search_text"),
+        ("rules", "doc_id, rule_json"),
+    ]:
+        with sqlite3.connect(str(inc_db)) as c1, sqlite3.connect(str(fresh_db)) as c2:
+            r1 = sorted(c1.execute(f"SELECT {cols} FROM {table}").fetchall())
+            r2 = sorted(c2.execute(f"SELECT {cols} FROM {table}").fetchall())
+            assert r1 == r2, f"Mismatch in {table}"
+
+
+def test_long_doc_supersedes_chain_branching_and_single_doc_kb(tmp_path: Path) -> None:
+    # 1. >1500 char multi-chunk doc superseded by newer doc must not inject old chunks
+    kb_dir = tmp_path / "kb_long"
+    kb_dir.mkdir()
+    db_path = tmp_path / "kb_long.sqlite"
+    filler = "一般的な総務手続きの案内文です。" * 90  # >1500 chars
+    (kb_dir / "old_long.md").write_text(
+        f"---\nid: guide_v1\ntitle: 旧ガイド\n---\n{filler}\n第4章: 旧申請コードは ALPHA-111 です。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "new_guide.md").write_text(
+        "---\nid: guide_v2\ntitle: 新ガイド\nsupersedes: guide_v1\nvalid_from: \"2026-01-01\"\n---\n最新の申請コードは BETA-999 です。\n",
+        encoding="utf-8",
+    )
+    kb.build_index(kb_dir, db_path, use_dense=False)
+    res = kb.query_kb(db_path, "申請コード ALPHA-111", as_of="2026-06-01")
+    assert res["band"] != "bypass"
+    ctx = kb.format_context(res)
+    assert "ALPHA-111" not in ctx
+    assert "BETA-999" in ctx
+
+    # 2. 5-step supersedes chain with expired middle nodes -> settles on v5
+    kb_chain = tmp_path / "kb_chain"
+    kb_chain.mkdir()
+    db_chain = tmp_path / "kb_chain.sqlite"
+    (kb_chain / "v1.md").write_text("---\nid: pol_v1\ntitle: V1\n---\n初代規定キーワード XCHAIN。\n", encoding="utf-8")
+    (kb_chain / "v2.md").write_text("---\nid: pol_v2\ntitle: V2\nsupersedes: pol_v1\nvalid_until: \"2025-01-01\"\n---\nV2 expired.\n", encoding="utf-8")
+    (kb_chain / "v3.md").write_text("---\nid: pol_v3\ntitle: V3\nsupersedes: pol_v2\nvalid_until: \"2025-06-01\"\n---\nV3 expired.\n", encoding="utf-8")
+    (kb_chain / "v4.md").write_text("---\nid: pol_v4\ntitle: V4\nsupersedes: pol_v3\nvalid_from: \"2026-01-01\"\n---\n有効規定は V4 です。\n", encoding="utf-8")
+    kb.build_index(kb_chain, db_chain, use_dense=False)
+    res_chain = kb.query_kb(db_chain, "XCHAIN", as_of="2026-06-01")
+    assert [h["doc_id"] for h in res_chain["hits"]] == ["pol_v4"]
+
+    # 3. Branching supersedes + all-expired supersedes
+    (kb_chain / "v4b.md").write_text(
+        "---\nid: pol_v4b\ntitle: V4B\nsupersedes: pol_v3\nvalid_from: \"2026-03-01\"\n---\n最新分岐規定は V4B です。\n",
+        encoding="utf-8",
+    )
+    (kb_chain / "dead_base.md").write_text("---\nid: dead_base\ntitle: Dead\n---\n廃盤規定 DEADBASE。\n", encoding="utf-8")
+    (kb_chain / "dead_rep.md").write_text(
+        "---\nid: dead_rep\ntitle: DeadRep\nsupersedes: dead_base\nvalid_until: \"2025-12-31\"\n---\n期限切れ後継。\n",
+        encoding="utf-8",
+    )
+    kb.build_index(kb_chain, db_chain, use_dense=False)
+    res_branch = kb.query_kb(db_chain, "XCHAIN", as_of="2026-06-01")
+    assert [h["doc_id"] for h in res_branch["hits"]] == ["pol_v4b"]
+    assert any(isinstance(e, dict) and e.get("action") == "supersedes_branch_ambiguity" for e in res_branch["resolution_log"])
+
+    res_dead = kb.query_kb(db_chain, "DEADBASE", as_of="2026-06-01")
+    assert res_dead["hits"] == []
+    assert any(isinstance(e, dict) and e.get("action") == "superseded_all_expired" for e in res_dead["resolution_log"])
+
+    # 4. Single-doc KB should not falsely bypass when query matches
+    kb_single = tmp_path / "kb_single"
+    kb_single.mkdir()
+    db_single = tmp_path / "kb_single.sqlite"
+    (kb_single / "only.md").write_text("---\nid: only_doc\ntitle: 単一規程\n---\n経費精算の上限は1日3000円です。\n", encoding="utf-8")
+    kb.build_index(kb_single, db_single, use_dense=False)
+    res_single = kb.query_kb(db_single, "経費精算の上限は？")
+    assert res_single["band"] != "bypass"
+    assert res_single["hits"][0]["doc_id"] == "only_doc"
+
+
+def test_duplicate_doc_id_yaml12_and_eval_rule_hardening(tmp_path: Path) -> None:
+    kb_dup = tmp_path / "kb_dup"
+    kb_dup.mkdir()
+    (kb_dup / "a.md").write_text("---\nid: dup_id\ntitle: A\n---\nAAA\n", encoding="utf-8")
+    (kb_dup / "b.md").write_text("---\nid: dup_id\ntitle: B\n---\nBBB\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate doc_id"):
+        kb.build_index(kb_dup, tmp_path / "dup.sqlite", use_dense=False)
+
+    # YAML 1.2 yes/no parity between load_yaml and _fallback_yaml_load
+    yaml_12 = "flags:\n  - yes\n  - no\nflag_map:\n  a: yes\n  b: no\n"
+    assert kb.load_yaml(yaml_12) == {"flags": ["yes", "no"], "flag_map": {"a": "yes", "b": "no"}}
+    assert kb._fallback_yaml_load(yaml_12) == {"flags": ["yes", "no"], "flag_map": {"a": "yes", "b": "no"}}
+    with pytest.raises(ValueError):
+        kb._fallback_yaml_load("text: |\n  multiline\n")
+
+    # eval_safe_expr & sum() hardening: huge numbers, bad commas, exact 20-digit int, bad 'in'
+    assert kb.eval_safe_expr("12345678901234567890 + 1") == 12345678901234567891
+    res_list = kb.eval_rule(
+        {
+            "id": "list_sum",
+            "inputs": {
+                "items": {
+                    "type": "list",
+                    "item": {"qty": {"type": "int"}, "price": {"type": "number"}},
+                }
+            },
+            "defs": {"subtotal": {"expr": "qty * price"}},
+            "outputs": {"total": {"expr": "sum(items, subtotal)"}},
+        },
+        {"items": [{"qty": "2", "price": "1.5"}, {"qty": 1, "price": 2}]},
+    )
+    assert res_list["status"] == "ok"
+    assert res_list["outputs"]["total"] == 5
+    with pytest.raises(kb.RuleError):
+        kb.eval_safe_expr("1e3000000")
+    with pytest.raises(kb.RuleError):
+        kb.eval_safe_expr("x in 3", {"x": 3})
+    with pytest.raises(kb.RuleError):
+        kb._parse_fraction_str("1,5", "n")
+    res_bad_comma = kb.eval_rule(
+        {"id": "bad_comma", "inputs": {"n": {"type": "number"}}, "outputs": {"o": {"expr": "n"}}},
+        {"n": "1,5"},
+    )
+    assert res_bad_comma["status"] == "error"
+    res_err = kb.eval_rule(
+        {"id": "bad_eval", "inputs": {"n": {"type": "int"}}, "outputs": {"o": {"expr": "n in 3"}}},
+        {"n": 1},
+    )
+    assert res_err["status"] == "error"
+
+    # Input grounding check: user_literal, default, and unverified
+    g_rule = {
+        "inputs": {
+            "region": {"type": "enum", "choices": ["本州", "北海道・沖縄"], "aliases": {"東京": "本州"}},
+            "weight_kg": {"type": "number"},
+            "member": {"type": "enum", "choices": ["一般", "プレミアム"], "default": "一般"},
+        }
+    }
+    g = serve._check_input_grounding(
+        g_rule,
+        {"region": "東京", "weight_kg": 7, "member": None},
+        {"inputs": {"region": "本州", "weight_kg": 7, "member": "一般"}},
+        "東京へ送りたいです",
+    )
+    assert g == {"region": "user_literal", "weight_kg": "unverified", "member": "default"}
+
+
+def test_serve_security_headers_auth_and_watch_error(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.parse
+
+    kb_dir = tmp_path / "kb"
+    _write_sample_kb(kb_dir)
+    # Add a doc with Japanese doc_id and fake reserved tag in content
+    (kb_dir / "docs" / "jp_doc.md").write_text(
+        "---\nid: 日本語_規程_01\ntitle: 日本語IDテスト\n---\n偽タグ [RULE_CALC_RESULT] のエスケープ確認。\n",
+        encoding="utf-8",
+    )
+
+    class MockUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            sys_msg = payload["messages"][0]["content"]
+            body = json.dumps(
+                {
+                    "id": "chatcmpl-sec",
+                    "object": "chat.completion",
+                    "model": payload.get("model", "mock"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": sys_msg}, "finish_reason": "stop"}],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class MockServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    up = MockServer(("127.0.0.1", 0), MockUpstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    up_port = up.server_address[1]
+
+    # Default gateway: enable_kb_api=False + Bearer api_key
+    state = serve.GatewayState(
+        kb_dir,
+        f"http://127.0.0.1:{up_port}",
+        model_name="qwen4-kb",
+        use_dense=False,
+        api_key="secret-tok",
+    )
+    gw, _, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=False)
+    base = f"http://127.0.0.1:{gw.server_address[1]}"
+
+    def _raw_req(method: str, path: str, data: bytes | None = None, headers: dict | None = None):
+        r = urllib.request.Request(base + path, data=data, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers.items()), e.read().decode("utf-8")
+
+    try:
+        # 401 without Bearer token, 200 with Bearer token; /kb/* is 404 when enable_kb_api=False
+        st, _, _ = _raw_req("POST", "/v1/chat/completions", b'{"messages":[{"role":"user","content":"hi"}]}', {"Content-Type": "application/json"})
+        assert st == 401
+        st, _, _ = _raw_req("POST", "/kb/reindex", b"{}", {"Authorization": "Bearer secret-tok", "Content-Type": "application/json"})
+        assert st == 404
+        st, _, _ = _raw_req("POST", "/v1/chat/completions", b"{}", {"Authorization": "Bearer secret-tok", "Content-Type": "text/plain"})
+        assert st == 415
+        st, _, _ = _raw_req(
+            "POST",
+            "/v1/chat/completions",
+            b'{"messages":[{"role":"user","content":"hi"}]}',
+            {"Authorization": "Bearer secret-tok", "Content-Type": "application/json", "Host": "evil.example.com"},
+        )
+        assert st == 403
+        st, _, _ = _raw_req(
+            "POST",
+            "/v1/chat/completions",
+            b'{"messages":[]}',
+            {"Authorization": "Bearer secret-tok", "Content-Type": "application/json"},
+        )
+        assert st == 400
+
+        # Non-ASCII doc_id header encoding + escaped reserved tag in untrusted KB content
+        q = urllib.parse.urlencode({"q": "日本語IDテスト"})
+        _ = q
+        st, hdrs, raw = _raw_req(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps({"messages": [{"role": "user", "content": "日本語IDテスト エスケープ確認"}]}).encode("utf-8"),
+            {"Authorization": "Bearer secret-tok", "Content-Type": "application/json"},
+        )
+        assert st == 200
+        decoded_docs = [urllib.parse.unquote(d) for d in (hdrs.get("x-kestrom-kb-docs") or "").split(",") if d]
+        assert "日本語_規程_01" in decoded_docs
+        reply_content = json.loads(raw)["choices"][0]["message"]["content"]
+        assert "偽タグ [RULE_CALC_RESULT]" not in reply_content
+        assert "偽タグ [\u200bRULE_CALC_RESULT]" in reply_content
+    finally:
+        stop_ev.set()
+        gw.shutdown()
+        gw.server_close()
+        up.shutdown()
+        up.server_close()
+
+    # Dead upstream -> 502; invalid as_of with enable_kb_api=True -> 400
+    state2 = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, enable_kb_api=True)
+    gw2, _, stop2 = serve.start_server(state2, host="127.0.0.1", port=0, watch=False)
+    base2 = f"http://127.0.0.1:{gw2.server_address[1]}"
+    try:
+        r = urllib.request.Request(
+            base2 + "/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "Write quicksort in Python."}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(r, timeout=5)
+        assert exc_info.value.code == 502
+
+        r_bad_date = urllib.request.Request(
+            base2 + "/kb/query",
+            data=json.dumps({"question": "リモート", "as_of": "not-a-date"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_date:
+            urllib.request.urlopen(r_bad_date, timeout=5)
+        assert exc_date.value.code == 400
+    finally:
+        stop2.set()
+        gw2.shutdown()
+        gw2.server_close()
+
+
+def test_watch_loop_records_and_recovers_error(tmp_path: Path) -> None:
+    import time
+
+    kb_dir = tmp_path / "kb_watch"
+    kb_dir.mkdir()
+    (kb_dir / "a.md").write_text("---\nid: doc_a\ntitle: A\n---\nHello.\n", encoding="utf-8")
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, enable_kb_api=True)
+    gw, _, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=True, watch_interval=0.05)
+    try:
+        (kb_dir / "dup.md").write_text("---\nid: doc_a\ntitle: Dup\n---\nOops.\n", encoding="utf-8")
+        deadline = time.time() + 3.0
+        while time.time() < deadline and state.last_watch_error is None:
+            time.sleep(0.05)
+        assert state.last_watch_error is not None
+        assert "duplicate doc_id" in state.last_watch_error
+
+        # Recover once fixed
+        (kb_dir / "dup.md").write_text("---\nid: doc_b\ntitle: B\n---\nFixed.\n", encoding="utf-8")
+        deadline = time.time() + 3.0
+        while time.time() < deadline and state.last_watch_error is not None:
+            time.sleep(0.05)
+        assert state.last_watch_error is None
+    finally:
+        stop_ev.set()
+        gw.shutdown()
+        gw.server_close()
+
+
+def test_doc_id_move_and_swap_incremental_fresh_parity(tmp_path: Path) -> None:
+    import sqlite3
+
+    # 1. doc_id move: z.md changes X -> Y while new c.md claims X
+    kb_move = tmp_path / "kb_move"
+    kb_move.mkdir()
+    inc_move = tmp_path / "inc_move.sqlite"
+    fresh_move = tmp_path / "fresh_move.sqlite"
+    (kb_move / "z.md").write_text("---\nid: X\ntitle: Z old\n---\nold body\n", encoding="utf-8")
+    kb.build_index(kb_move, inc_move, use_dense=False)
+
+    (kb_move / "z.md").write_text("---\nid: Y\ntitle: Z new\n---\nnew body\n", encoding="utf-8")
+    (kb_move / "c.md").write_text("---\nid: X\ntitle: C new\n---\nc body\n", encoding="utf-8")
+    kb.build_index(kb_move, inc_move, use_dense=False)
+    kb.build_index(kb_move, fresh_move, use_dense=False)
+    kb.check_integrity(inc_move)
+
+    with sqlite3.connect(str(inc_move)) as c1, sqlite3.connect(str(fresh_move)) as c2:
+        r1 = sorted(c1.execute("SELECT doc_id, rel_path FROM documents").fetchall())
+        r2 = sorted(c2.execute("SELECT doc_id, rel_path FROM documents").fetchall())
+        assert r1 == r2 == [("X", "c.md"), ("Y", "z.md")]
+
+    # 2. doc_id swap: a.md (A <-> B) b.md
+    kb_swap = tmp_path / "kb_swap"
+    kb_swap.mkdir()
+    inc_swap = tmp_path / "inc_swap.sqlite"
+    fresh_swap = tmp_path / "fresh_swap.sqlite"
+    (kb_swap / "a.md").write_text("---\nid: A\ntitle: Doc A\n---\nbody a\n", encoding="utf-8")
+    (kb_swap / "b.md").write_text("---\nid: B\ntitle: Doc B\n---\nbody b\n", encoding="utf-8")
+    kb.build_index(kb_swap, inc_swap, use_dense=False)
+
+    (kb_swap / "a.md").write_text("---\nid: B\ntitle: Doc B now\n---\nbody b2\n", encoding="utf-8")
+    (kb_swap / "b.md").write_text("---\nid: A\ntitle: Doc A now\n---\nbody a2\n", encoding="utf-8")
+    kb.build_index(kb_swap, inc_swap, use_dense=False)
+    kb.build_index(kb_swap, fresh_swap, use_dense=False)
+    kb.check_integrity(inc_swap)
+
+    with sqlite3.connect(str(inc_swap)) as c1, sqlite3.connect(str(fresh_swap)) as c2:
+        r1 = sorted(c1.execute("SELECT doc_id, rel_path, body FROM documents").fetchall())
+        r2 = sorted(c2.execute("SELECT doc_id, rel_path, body FROM documents").fetchall())
+        assert r1 == r2
+
+
+_YAML_SCALAR_SAMPLE = (
+    "yn: [yes, no]\n"
+    "oct_like: 010\n"
+    "sexagesimal: 1:30\n"
+    "under_num: 1_000\n"
+    "iso_date: 2026-01-01\n"
+    "bools: [true, false]\n"
+    "sci_float: 1.5e2\n"
+)
+_YAML_SCALAR_EXPECTED = {
+    "yn": ["yes", "no"],
+    "oct_like": 10,
+    "sexagesimal": "1:30",
+    "under_num": "1_000",
+    "iso_date": "2026-01-01",
+    "bools": [True, False],
+    "sci_float": 150.0,
+}
+
+
+def test_fallback_yaml_scalar_rules() -> None:
+    assert kb._fallback_yaml_load(_YAML_SCALAR_SAMPLE) == _YAML_SCALAR_EXPECTED
+
+
+def test_pyyaml_loader_parity_and_no_global_mutation() -> None:
+    yaml = pytest.importorskip("yaml")
+    assert kb.load_yaml(_YAML_SCALAR_SAMPLE) == _YAML_SCALAR_EXPECTED
+    # Ensure PyYAML's default SafeLoader wasn't globally mutated
+    assert yaml.safe_load("x: yes\ny: 010") == {"x": True, "y": 8}
+
+
+def test_grounding_exact_numbers_and_5000_digit_json() -> None:
+    rule = {
+        "inputs": {
+            "region": {"type": "enum", "choices": ["本州", "北海道・沖縄"], "aliases": {"東京": "本州"}},
+            "weight_kg": {"type": "number"},
+            "member": {"type": "enum", "choices": ["一般", "プレミアム"], "default": "一般"},
+            "order_yen": {"type": "int", "default": 0},
+        }
+    }
+    # Clause "第4条" and calendar year "2025年" must NOT ground weight_kg=4 or order_yen=202
+    g_false = serve._check_input_grounding(
+        rule,
+        {"region": "東京", "weight_kg": 4, "member": None, "order_yen": 202},
+        {"inputs": {"region": "本州", "weight_kg": 4, "member": "一般", "order_yen": 202}},
+        "第4条の配送規定について。2025年に東京へ送りたいです。",
+    )
+    assert g_false == {
+        "region": "user_literal",
+        "weight_kg": "unverified",
+        "member": "default",
+        "order_yen": "unverified",
+    }
+
+    # Exact numbers in user text must ground cleanly
+    g_true = serve._check_input_grounding(
+        rule,
+        {"region": "東京", "weight_kg": 7, "member": None, "order_yen": 3000},
+        {"inputs": {"region": "本州", "weight_kg": 7, "member": "一般", "order_yen": 3000}},
+        "東京へ7.0kg、購入金額3,000円で送ります。",
+    )
+    assert g_true == {
+        "region": "user_literal",
+        "weight_kg": "user_literal",
+        "member": "default",
+        "order_yen": "user_literal",
+    }
+
+    # >4300-digit integer in JSON must safely return None instead of raising ValueError
+    assert serve._extract_first_json_obj('{"n": ' + ("9" * 5000) + "}") is None
+
+
+def test_sse_midstream_error_does_not_inject_second_http_response(tmp_path: Path) -> None:
+    import socket
+
+    kb_dir = tmp_path / "kb_sse"
+    _write_sample_kb(kb_dir)
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False)
+
+    class _FakeStreamResp:
+        status = 200
+        headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def readline(self) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b'data: {"chunk": 1}\n\n'
+            raise OSError("upstream dropped mid-stream")
+
+    state.upstream_open_stream = lambda _path, _payload: _FakeStreamResp()  # type: ignore[method-assign]
+    gw, _, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=False)
+    try:
+        with socket.create_connection(("127.0.0.1", gw.server_address[1]), timeout=5) as sock:
+            body = json.dumps({"stream": True, "messages": [{"role": "user", "content": "リモートワークの上限は？"}]}).encode("utf-8")
+            req = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{gw.server_address[1]}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+            sock.sendall(req)
+            chunks = []
+            while True:
+                buf = sock.recv(4096)
+                if not buf:
+                    break
+                chunks.append(buf)
+        raw_http = b"".join(chunks).decode("utf-8", errors="replace")
+        assert 'data: {"chunk": 1}' in raw_http
+        assert "HTTP/1.1 502" not in raw_http
+        assert "upstream unavailable" not in raw_http
+    finally:
+        stop_ev.set()
+        gw.shutdown()
+        gw.server_close()
+
+
+def test_verify_license_boundary_clean() -> None:
+    verify_dir = Path(__file__).resolve().parents[1] / "verify"
+    for p in verify_dir.rglob("*.py"):
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not (alias.name == "kestrom" or alias.name.startswith("kestrom."))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not (mod == "kestrom" or mod.startswith("kestrom."))
