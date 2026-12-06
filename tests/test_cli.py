@@ -5,7 +5,7 @@ import pytest
 
 import kestrom.__main__ as k
 import kestrom_verify.__main__ as v
-from kestrom import audit, bridge, ifc, inspect, kv, rows
+from kestrom import audit, bridge, decision, ifc, inspect, kv, rows
 from kestrom_verify import call
 
 
@@ -22,6 +22,8 @@ from kestrom_verify import call
     (["inspect"], k, inspect.__doc__), (["inspect", "--help"], k, inspect.__doc__), (["inspect", "nope"], k, inspect.__doc__),
     (["inspect", "shape"], k, inspect.__doc__), (["inspect", "mirror"], k, inspect.__doc__), (["inspect", "disarm"], k, inspect.__doc__),
     (["audit"], k, audit.__doc__), (["audit", "--help"], k, audit.__doc__),
+    (["decision"], k, decision.__doc__), (["decision", "--help"], k, decision.__doc__), (["decision", "nope"], k, decision.__doc__),
+    (["decision", "inspect"], k, decision.__doc__), (["decision", "run"], k, decision.__doc__),
     (["rows", "ban", "-h"], k, rows.__doc__),
     ([], v, v.__doc__), (["range", "--help"], v, v.__doc__), (["range"], v, v.__doc__), (["generate", "mlx"], v, v.__doc__),
     (["logits", "--help"], v, v.__doc__), (["diff"], v, v.__doc__)])

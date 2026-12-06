@@ -2,9 +2,12 @@
 fires, directions added to layers where a condition on the prompt or the output holds, listed phrases backed out of and a loop in the
 thinking stopped (both Experimental), the answer opened with the class that rules of their own answer for the prompt (and the thinking with a text that holds it). Every output records its events, the positions where an edit acted; before the first one the decoding is the
 original's, so check it with kestrom-verify compare events against two runs of the unchanged model (kestrom-verify generate mlx).
-  kestrom generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--rdepth RDEPTH.npz] [--max-tokens N]
+  kestrom generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--rdepth RDEPTH.npz] [--sidecar CONFIG.json] [--max-tokens N]
   --rules          the rules: a .dsl file, or a fit of kestrom rules fit when they read probed features
   --rdepth         Experimental: kestrom-rdepth-v1 .npz map from `kestrom rdepth fit` (KV-shared models only; Tier 1)
+  --sidecar        Experimental: kestrom.sidecar.config.v1 JSON (python -m pydoc kestrom.sidecar). Trusted: its plugin and command
+                   run as code. A prompt the gate bypasses decodes as without it (no event); an activated one records event 0.
+                   Each prompt carries its user text (text, prompt or data.text)
   --rdepth-mode    loopcd (default) or procrustes
   --rdepth-loops   loop passes T (default 2; 3 and 4 warn of saturation, above 4 is refused)
   --rdepth-tau     Stage-2 confidence threshold for T=1 bypass (default 0.98)
@@ -19,7 +22,8 @@ when it gave up), with an open line open (the class the answer opens with by tha
 and the line gives no class, the answer was left alone, the thinking did not end or the answer was cut short of it), with a kv line
 kv (the matched bank entry key, a list of keys when MAX_MATCH > 1 matches several, or null where no entry matched), and with an alu line
 alu (each inline sidecar arithmetic firing whose whole value the output holds: position, expr, injected); with --rdepth, events
-also hold the positions where the loop ran, and rdepth (stage1_active, fired_steps, mean_T, mode)."""
+also hold the positions where the loop ran, and rdepth (stage1_active, fired_steps, mean_T, mode); with --sidecar, sidecar (null where
+the gate bypassed the prompt; for an activated prompt the sidecar result, events [0], and none of open, kv, alu or rdepth)."""
 import argparse
 import json
 import re
@@ -28,7 +32,7 @@ import numpy as np
 
 from kestrom_verify import report
 
-from . import kv, loopguard, rdepth, rules
+from . import kv, loopguard, rdepth, rules, sidecar
 
 MAX_PER_POSITION = 20  # backtracks for a phrase at one position before giving up there
 INLINE_ALU_RE = re.compile(r"(?<![0-9A-Za-z_.,])(\d{1,3}(?:,\d{3})+|\d+)\s*([+\-*×])\s*(\d{1,3}(?:,\d{3})+|\d+)\s*=( ?)\Z")
@@ -274,6 +278,7 @@ def run(
     rdepth_alpha=rdepth.DEFAULT_ALPHA,
     rdepth_beta=rdepth.DEFAULT_BETA,
     rdepth_gate=rdepth.DEFAULT_GATE,
+    sidecar_file=None,
 ):
     from mlx_lm import load
     model, tok = load(str(model_dir))
@@ -282,6 +287,7 @@ def run(
         rules.SIDE.update(rules.load(rules_file, tok))
         if rules.SIDE["kv"]:
             kv.check_model(rules.SIDE["kv"][0], model_dir)
+    sidecar_runner = sidecar.SidecarRunner.from_config(sidecar_file, model=model, tok=tok, model_dir=model_dir) if sidecar_file else None
     rdepth_cfg = None
     if rdepth_file:
         if rules_file:
@@ -304,6 +310,51 @@ def run(
     think_start = tok.convert_tokens_to_ids("<think>") if "<think>" in tok.get_vocab() else None
     with open(out, "w", encoding="utf-8") as f:  # one line per prompt as it is done (a long run keeps what it finished)
         for x in report.read(prompts_file):
+            if sidecar_runner is not None:
+                if not sidecar.prompt_text(x):
+                    raise SystemExit(f"--sidecar reads the user text of each prompt (text, prompt or data.text): none in {x['id']!r}")
+                last_toks: list[int] = []
+                last_finish: list[str] = ["stop"]
+
+                def _summarize(headline, facts, limitations):
+                    prompt_str = (
+                        f"Headline: {headline}\n"
+                        f"Verified facts:\n" + "\n".join(facts) + "\n"
+                        + ("Limitations:\n" + "\n".join(limitations) + "\n" if limitations else "")
+                        + "Summarize concisely using only the verified numbers and units above."
+                    )
+                    sum_ids = kv._chat_messages_ids(tok, [{"role": "user", "content": prompt_str}], enable_thinking=False)
+                    if len(sum_ids) <= 2:
+                        sum_ids = tok.encode(prompt_str, add_special_tokens=True)
+                    if rules_file:
+                        rules.start(model, sum_ids)
+                    s_toks, s_finish, _, _ = decode(
+                        model, tok, sum_ids, int(max_tokens), rules.SIDE.get("phrases", ()),
+                        rules.SIDE.get("window"), think_end, None, think_start, None, None, None,
+                    )
+                    last_toks[:] = s_toks
+                    last_finish[0] = s_finish
+                    return tok.decode(s_toks)
+
+                sc_res = sidecar_runner.run(x, generate_summary_fn=_summarize)
+                if sc_res["activated"]:
+                    text_out = sc_res["text"] or ""
+                    summary_kept = not sc_res["sidecar"]["fallback_used"] and last_toks
+                    toks = last_toks if summary_kept else [int(t) for t in tok.encode(text_out, add_special_tokens=False)]
+                    events = sc_res["events"]
+                    row = dict(
+                        {k: v for k, v in x.items() if k != "ids"},
+                        finish=last_finish[0] if summary_kept else "stop",
+                        tokens=toks,
+                        text=text_out,
+                        events=events,
+                        detail=[],
+                        sidecar=sc_res["sidecar"],
+                    )
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    f.flush()
+                    print(x["id"], "stop", len(toks), "events", len(events), flush=True)
+                    continue
             if rules_file:
                 rules.start(model, x["ids"])
             opening = rules.opening(x)
@@ -339,6 +390,8 @@ def run(
                 row["alu"] = [{k: v for k, v in e.items() if k != "length"} for e in alu_fires]
             if rdepth_meta is not None:
                 row["rdepth"] = rdepth_meta
+            if sidecar_runner is not None:
+                row["sidecar"] = None
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
             print(x["id"], finish, len(toks), "events", len(events), flush=True)
@@ -356,10 +409,11 @@ def main(*argv):
     a.add_argument("--rdepth-alpha", type=float, default=rdepth.DEFAULT_ALPHA)
     a.add_argument("--rdepth-beta", type=float, default=rdepth.DEFAULT_BETA)
     a.add_argument("--rdepth-gate", choices=rdepth.GATES, default=rdepth.DEFAULT_GATE)
+    a.add_argument("--sidecar", default=None)
     o = a.parse_args(argv)
     run(
         o.model, o.prompts, o.out, o.max_tokens, o.rules,
         rdepth_file=o.rdepth, rdepth_mode=o.rdepth_mode, rdepth_loops=o.rdepth_loops,
         rdepth_tau=o.rdepth_tau, rdepth_alpha=o.rdepth_alpha, rdepth_beta=o.rdepth_beta,
-        rdepth_gate=o.rdepth_gate,
+        rdepth_gate=o.rdepth_gate, sidecar_file=o.sidecar,
     )
