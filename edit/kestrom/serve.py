@@ -2,7 +2,7 @@
 
 Serves a local knowledge pack (`docs/`, `tables/`, `rules/`) in front of any OpenAI-compatible
 local LLM backend (verified with `llama-server` for GGUF; API-compatible endpoints such as
-`mlx_lm.server` follow the same OpenAI contract) with zero training:
+`mlx_lm.server` follow the same OpenAI contract, untested) with zero training:
   - Hybrid FTS5 + dense RRF retrieval, optional cross-encoder reranking, and post-retrieval graph
     resolution (`supersedes`, `exception_of`, `valid_from`/`valid_until`, `always_include`)
   - 3-band gating (`bypass` forwards parsed-equivalent request JSON unmodified except optional

@@ -779,34 +779,35 @@ def test_doc_id_move_and_swap_incremental_fresh_parity(tmp_path: Path) -> None:
         assert r1 == r2
 
 
-def test_yaml_scalar_parity_no_global_mutation() -> None:
-    sample = (
-        "yn: [yes, no]\n"
-        "oct_like: 010\n"
-        "sexagesimal: 1:30\n"
-        "under_num: 1_000\n"
-        "iso_date: 2026-01-01\n"
-        "bools: [true, false]\n"
-        "sci_float: 1.5e2\n"
-    )
-    expected = {
-        "yn": ["yes", "no"],
-        "oct_like": 10,
-        "sexagesimal": "1:30",
-        "under_num": "1_000",
-        "iso_date": "2026-01-01",
-        "bools": [True, False],
-        "sci_float": 150.0,
-    }
-    assert kb._fallback_yaml_load(sample) == expected
-    assert kb.load_yaml(sample) == expected
-    try:
-        import yaml
+_YAML_SCALAR_SAMPLE = (
+    "yn: [yes, no]\n"
+    "oct_like: 010\n"
+    "sexagesimal: 1:30\n"
+    "under_num: 1_000\n"
+    "iso_date: 2026-01-01\n"
+    "bools: [true, false]\n"
+    "sci_float: 1.5e2\n"
+)
+_YAML_SCALAR_EXPECTED = {
+    "yn": ["yes", "no"],
+    "oct_like": 10,
+    "sexagesimal": "1:30",
+    "under_num": "1_000",
+    "iso_date": "2026-01-01",
+    "bools": [True, False],
+    "sci_float": 150.0,
+}
 
-        # Ensure PyYAML's default SafeLoader wasn't globally mutated
-        assert yaml.safe_load("x: yes\ny: 010") == {"x": True, "y": 8}
-    except ImportError:
-        pass
+
+def test_fallback_yaml_scalar_rules() -> None:
+    assert kb._fallback_yaml_load(_YAML_SCALAR_SAMPLE) == _YAML_SCALAR_EXPECTED
+
+
+def test_pyyaml_loader_parity_and_no_global_mutation() -> None:
+    yaml = pytest.importorskip("yaml")
+    assert kb.load_yaml(_YAML_SCALAR_SAMPLE) == _YAML_SCALAR_EXPECTED
+    # Ensure PyYAML's default SafeLoader wasn't globally mutated
+    assert yaml.safe_load("x: yes\ny: 010") == {"x": True, "y": 8}
 
 
 def test_grounding_exact_numbers_and_5000_digit_json() -> None:
