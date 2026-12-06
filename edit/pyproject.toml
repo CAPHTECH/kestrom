@@ -33,6 +33,7 @@ Issues = "https://github.com/CAPHTECH/kestrom/issues"
 [project.optional-dependencies]
 mlx = ["mlx", "mlx-lm", "transformers"]
 gguf = ["gguf", "transformers"]
+kb = ["pyyaml", "torch", "transformers"]
 torch = ["torch", "transformers>=5", "safetensors"]
 cuda = ["torch", "transformers>=5", "safetensors", "bitsandbytes", "accelerate"]
 

@@ -5,7 +5,7 @@ import pytest
 
 import kestrom.__main__ as k
 import kestrom_verify.__main__ as v
-from kestrom import audit, bridge, decision, ifc, inspect, kv, rows
+from kestrom import audit, bridge, decision, ifc, inspect, kb, kv, rows, serve
 from kestrom_verify import call
 
 
@@ -24,6 +24,9 @@ from kestrom_verify import call
     (["audit"], k, audit.__doc__), (["audit", "--help"], k, audit.__doc__),
     (["decision"], k, decision.__doc__), (["decision", "--help"], k, decision.__doc__), (["decision", "nope"], k, decision.__doc__),
     (["decision", "inspect"], k, decision.__doc__), (["decision", "run"], k, decision.__doc__),
+    (["kb"], k, kb.__doc__), (["kb", "--help"], k, kb.__doc__), (["kb", "nope"], k, kb.__doc__),
+    (["kb", "index"], k, kb.__doc__), (["kb", "query"], k, kb.__doc__), (["kb", "eval-rule"], k, kb.__doc__),
+    (["serve"], k, serve.__doc__), (["serve", "--help"], k, serve.__doc__),
     (["rows", "ban", "-h"], k, rows.__doc__),
     ([], v, v.__doc__), (["range", "--help"], v, v.__doc__), (["range"], v, v.__doc__), (["generate", "mlx"], v, v.__doc__),
     (["logits", "--help"], v, v.__doc__), (["diff"], v, v.__doc__)])
