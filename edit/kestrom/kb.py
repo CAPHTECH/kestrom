@@ -1523,11 +1523,14 @@ def query_kb(
             band = "bypass"
             if not include_core_on_bypass:
                 core_docs = []
-            resolved_hits = [] if band == "bypass" else resolved_hits
-        elif top_score < high_threshold:
-            band = "soft"
+            resolved_hits = []
         else:
-            band = "strong"
+            band = "soft" if top_score < high_threshold else "strong"
+            resolved_hits = [
+                h
+                for h in resolved_hits
+                if h["score"] >= low_threshold or str(h.get("reason") or "").startswith("exception_of:")
+            ]
 
         for item in core_docs:
             fetched = _fetch_doc_content(conn, item["doc_id"], docs_by_id, q_tokens)
