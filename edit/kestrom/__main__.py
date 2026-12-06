@@ -1,7 +1,7 @@
 """kestrom: edit a language model inside a range you can check (kestrom-verify).
 
 Supported commands (enterprise / audit / runtime):
-  generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--rdepth RDEPTH.npz] [--max-tokens N]
+  generate MODEL PROMPTS.json OUT.jsonl [--rules RULES.dsl|FIT.npz] [--rdepth RDEPTH.npz] [--sidecar CONFIG.json] [--max-tokens N]
                                                         greedy decoding with the inference-time edits of a rules file; the
                                                         output is the original's until the first event
   kv compile MODEL RULES.dsl FACTS.json OUT_DIR [PREV_DIR] [PREFIX_MODE] [STORAGE]
@@ -43,6 +43,10 @@ Supported commands (enterprise / audit / runtime):
                                                         deterministic audit.json, audit.html, and audit.sarif
 
 Experimental commands (research / reproduction):
+  decision {inspect, run} ...                           closed-choice Decision Readout & multi-backend routing (rules, probe,
+                                                        readout_1tok, two_stage_readout, encoder_student)
+  generate --sidecar CONFIG.json                        an external engine run for the prompts a gate activates (its config
+                                                        is run as code)
   ifc firewall ...                                      twin-track decoding against secret leakage (tier 1)
   generate --rules with phrase or loopguard lines       going back at a listed phrase or a thinking loop (not being finished)
   rdepth {fit, inspect} ...                             zero-training, Tier-1 mid-layer loop feedback map on KV-shared models
@@ -62,7 +66,7 @@ Experimental commands (research / reproduction):
 A command that reads the tensors of a folder of safetensors by name stops on a name in two shards (which copy is the model's?).
 kestrom COMMAND --help prints the help of its module; every module's docstring has the details (python -m pydoc kestrom.generate, kestrom.kv, kestrom.bridge, kestrom.ifc, kestrom.rules, kestrom.steer, kestrom.loopguard,
 kestrom.rows, kestrom.trigger, kestrom.find, kestrom.mlp,
-kestrom.units, kestrom.train, kestrom.inspect, kestrom.mirror, kestrom.audit, kestrom.rdepth)."""
+kestrom.units, kestrom.train, kestrom.inspect, kestrom.mirror, kestrom.audit, kestrom.rdepth, kestrom.decision, kestrom.sidecar)."""
 import importlib
 import sys
 
@@ -82,6 +86,7 @@ COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile"
             "inspect": ("inspect", {**{k: k for k in ("quant", "base", "shape", "lens", "behavior", "trigger", "gguf")},
                                     "mirror": "mirror:mirror", "disarm": "mirror:disarm"}),
             "rdepth": ("rdepth", {"fit": "fit", "inspect": "inspect"}),
+            "decision": ("decision", {"inspect": "inspect_cli", "run": "run_cli"}),
             "audit": ("audit", "audit")}
 
 
