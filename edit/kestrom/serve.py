@@ -288,8 +288,9 @@ class GatewayState:
             req_payload: dict[str, Any] = {
                 "messages": [{"role": "user", "content": extract_prompt}],
                 "temperature": 0.0,
-                "max_tokens": 256,
+                "max_tokens": 512,
                 "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
             }
             if upstream_model:
                 req_payload["model"] = upstream_model
@@ -298,7 +299,8 @@ class GatewayState:
                 continue
             try:
                 resp_obj = json.loads(raw.decode("utf-8"))
-                content = resp_obj["choices"][0]["message"]["content"]
+                msg_obj = resp_obj["choices"][0]["message"]
+                content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
             except (KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
                 continue
             extracted = _extract_first_json_obj(str(content))
