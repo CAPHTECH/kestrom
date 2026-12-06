@@ -104,7 +104,7 @@ def _parse_scalar(val: str) -> Any:
         return out
     if re.fullmatch(r"[+-]?\d+", s):
         return int(s)
-    if re.fullmatch(r"[+-]?\d+\.\d+", s):
+    if re.fullmatch(r"[+-]?\d+\.\d+(?:[eE][+-]?\d+)?", s):
         return float(s)
     return s
 
@@ -237,21 +237,49 @@ def _fallback_yaml_load(text: str) -> Any:
 
 
 def load_yaml(text: str) -> Any:
-    """Parse YAML via PyYAML (YAML 1.2 bool rules) if installed, else built-in subset parser."""
+    """Parse YAML via PyYAML (aligned with fallback scalar rules) if installed, else built-in subset parser."""
     try:
         import yaml
 
         class _YAML12SafeLoader(yaml.SafeLoader):
-            pass
+            yaml_implicit_resolvers = {
+                k: [
+                    pair
+                    for pair in v
+                    if pair[0]
+                    not in (
+                        "tag:yaml.org,2002:bool",
+                        "tag:yaml.org,2002:int",
+                        "tag:yaml.org,2002:float",
+                        "tag:yaml.org,2002:timestamp",
+                    )
+                ]
+                for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()
+            }
+            yaml_constructors = dict(yaml.SafeLoader.yaml_constructors)
 
-        for ch, resolvers in list(_YAML12SafeLoader.yaml_implicit_resolvers.items()):
-            _YAML12SafeLoader.yaml_implicit_resolvers[ch] = [
-                (tag, pat) for tag, pat in resolvers if tag != "tag:yaml.org,2002:bool"
-            ]
         _YAML12SafeLoader.add_implicit_resolver(
             "tag:yaml.org,2002:bool",
             re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
             list("tTfF"),
+        )
+        _YAML12SafeLoader.add_implicit_resolver(
+            "tag:yaml.org,2002:int",
+            re.compile(r"^[+-]?\d+$"),
+            list("-+0123456789"),
+        )
+        _YAML12SafeLoader.add_implicit_resolver(
+            "tag:yaml.org,2002:float",
+            re.compile(r"^[+-]?\d+\.\d+(?:[eE][+-]?\d+)?$"),
+            list("-+0123456789"),
+        )
+        _YAML12SafeLoader.add_constructor(
+            "tag:yaml.org,2002:int",
+            lambda loader, node: int(loader.construct_scalar(node), 10),
+        )
+        _YAML12SafeLoader.add_constructor(
+            "tag:yaml.org,2002:float",
+            lambda loader, node: float(loader.construct_scalar(node)),
         )
         loaded = yaml.load(text, Loader=_YAML12SafeLoader)
         return {} if loaded is None else loaded
@@ -785,18 +813,21 @@ def build_index(
             seen_ids[doc_id] = rel
             to_write.append((rel, full_sha, kind, meta, body, chunk_texts, row_records, rule_dict))
 
-        for rel, full_sha, kind, meta, body, chunk_texts, row_records, rule_dict in to_write:
+        # Delete all old and incoming doc_ids before any insert so id moves/swaps stay atomic and parity-clean
+        ids_to_delete: set[str] = set()
+        for rel, _full_sha, _kind, meta, _body, _chunk_texts, _row_records, _rule_dict in to_write:
             doc_id = meta["id"]
             if rel in existing:
-                old_id = existing[rel][0]
-                _delete_doc(conn, old_id)
+                ids_to_delete.add(existing[rel][0])
                 updated += 1
             else:
-                if conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone():
-                    _delete_doc(conn, doc_id)
-                    updated += 1
-                else:
-                    added += 1
+                added += 1
+            ids_to_delete.add(doc_id)
+        for did in sorted(ids_to_delete):
+            _delete_doc(conn, did)
+
+        for rel, full_sha, kind, meta, body, chunk_texts, row_records, rule_dict in to_write:
+            doc_id = meta["id"]
 
             conn.execute(
                 "INSERT INTO documents(doc_id, rel_path, sha256, kind, title, body, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?)",

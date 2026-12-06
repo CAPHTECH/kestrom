@@ -1,11 +1,13 @@
 """OpenAI-compatible Knowledge Gateway server backed by kestrom.kb (Experimental).
 
 Serves a local knowledge pack (`docs/`, `tables/`, `rules/`) in front of any OpenAI-compatible
-local LLM backend (such as `llama-server` for GGUF or `mlx_lm.server`) with zero training:
+local LLM backend (verified with `llama-server` for GGUF; API-compatible endpoints such as
+`mlx_lm.server` follow the same OpenAI contract) with zero training:
   - Hybrid FTS5 + dense RRF retrieval, optional cross-encoder reranking, and post-retrieval graph
     resolution (`supersedes`, `exception_of`, `valid_from`/`valid_until`, `always_include`)
-  - 3-band gating (`bypass` forwards the parsed request JSON with identical semantics; `soft`/`strong` mount resolved context)
-  - 1-shot structured variable extraction + deterministic Fraction rule evaluation with literal grounding
+  - 3-band gating (`bypass` forwards parsed-equivalent request JSON unmodified except optional
+    `--upstream-model` rewrite; `soft`/`strong` mount resolved context)
+  - 1-shot structured variable extraction + deterministic Fraction rule evaluation with exact numeric grounding
   - Optional background file watcher (`--watch`), Host/Content-Type checks, Bearer auth, and opt-in `/kb/*` API
 
 Command (Experimental):
@@ -30,6 +32,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -85,7 +88,7 @@ def _extract_first_json_obj(text: str) -> dict[str, Any] | None:
                 try:
                     parsed = json.loads(snippet)
                     return parsed if isinstance(parsed, dict) else None
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError):
                     return None
     return None
 
@@ -128,6 +131,37 @@ def _build_search_query(messages: list[dict[str, Any]]) -> tuple[str, str]:
     return latest, latest
 
 
+def _extract_user_numbers(norm_user: str) -> tuple[set[Fraction], set[Fraction]]:
+    """Extract standalone exact Fractions from user text, separating calendar/date numbers."""
+    general: set[Fraction] = set()
+    date_only: set[Fraction] = set()
+    num_re = re.compile(r"(?<![\d.])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\d.])")
+    for m in num_re.finditer(norm_user):
+        raw_tok = m.group(1)
+        before = norm_user[: m.start()].rstrip()
+        after = norm_user[m.end() :].lstrip()
+        # Ignore structural clause citations such as "第4条" or "第2項"
+        if before.endswith("第") and after[:1] in ("条", "項", "章", "節", "版", "回", "号"):
+            continue
+        try:
+            frac = kb._parse_fraction_str(raw_tok, "user")
+        except kb.RuleError:
+            continue
+        is_calendar_year = len(raw_tok) == 4 and raw_tok.isdigit() and after.startswith("年")
+        is_calendar_day = bool(re.search(r"\d+\s*年\s*$", before)) and after[:1] == "月"
+        is_month_day = after[:1] == "月" and bool(re.match(r"月\s*\d+\s*日", after))
+        if is_calendar_year or is_calendar_day or is_month_day:
+            date_only.add(frac)
+            continue
+        general.add(frac)
+        if after.startswith("万"):
+            try:
+                general.add(kb._check_fraction(frac * 10000))
+            except kb.RuleError:
+                pass
+    return general, date_only
+
+
 def _check_input_grounding(
     rule: dict[str, Any],
     extracted: dict[str, Any],
@@ -136,6 +170,7 @@ def _check_input_grounding(
 ) -> dict[str, str]:
     norm_user = unicodedata.normalize("NFKC", user_text).lower()
     compact_user = re.sub(r"[\s,、。]+", "", norm_user)
+    user_nums, user_date_nums = _extract_user_numbers(norm_user)
     inputs_spec = rule.get("inputs") or {}
     norm_inputs = eval_res.get("inputs") or {}
     grounding: dict[str, str] = {}
@@ -145,16 +180,37 @@ def _check_input_grounding(
             continue
         raw_val = extracted.get(k)
         spec = inputs_spec.get(k) if isinstance(inputs_spec.get(k), dict) else {}
+        typ = str(spec.get("type") or "").lower()
+        is_num = typ in ("int", "number") or (isinstance(val, (int, float)) and not isinstance(val, bool))
+        if is_num:
+            try:
+                target_num = kb._parse_fraction_str(str(val), k)
+            except kb.RuleError:
+                grounding[k] = "unverified"
+                continue
+            unit = str(spec.get("unit") or "").strip()
+            allowed_nums = (user_nums | user_date_nums) if unit in ("年", "年度", "年間", "月", "日") else user_nums
+            grounding[k] = "user_literal" if target_num in allowed_nums else "unverified"
+            continue
+
         candidates = [str(raw_val), str(val)]
         for ak, av in (spec.get("aliases") or {}).items():
             if str(av) == str(val):
                 candidates.append(str(ak))
         matched = False
         for c in candidates:
-            cn = re.sub(r"[\s,]+", "", unicodedata.normalize("NFKC", c).lower())
-            if cn and cn in compact_user:
-                matched = True
-                break
+            cn = unicodedata.normalize("NFKC", c).lower().strip()
+            if not cn:
+                continue
+            if re.fullmatch(r"[a-z0-9_.\-]+", cn):
+                if re.search(rf"(?<![a-z0-9_]){re.escape(cn)}(?![a-z0-9_])", norm_user):
+                    matched = True
+                    break
+            else:
+                cn_compact = re.sub(r"[\s,]+", "", cn)
+                if cn_compact and cn_compact in compact_user:
+                    matched = True
+                    break
         grounding[k] = "user_literal" if matched else "unverified"
     return grounding
 
@@ -162,7 +218,7 @@ def _check_input_grounding(
 def _inject_context_messages(messages: list[dict[str, Any]], context_block: str, band: str) -> list[dict[str, Any]]:
     instruction = (
         "以下の社内・業務知識（[CORE] / [DOC] / [TABLE] / [RULE] / [RULE_CALC_RESULT] / [MISSING_RULE_INPUTS]）を根拠として回答してください。\n"
-        "- [RULE_CALC_RESULT] がある場合は、input_grounding を確認し、すべて user_literal または default であればその確定計算値と matched_clauses（一致条項）・evaluated_clauses（評価条項）をそのまま使って回答してください（unverified の入力が含まれる場合は、その前提条件が正しいかユーザーへ確認を促してください）。\n"
+        "- [RULE_CALC_RESULT] がある場合は、input_grounding を確認し、すべて user_literal または default であればその確定計算値をそのまま使い、matched_clauses を適用条項、evaluated_clauses と trace で成立を確認した項目のみを適用割引・条件として回答してください（unverified の入力が含まれる場合は、その前提条件が正しいかユーザーへ確認を促してください）。\n"
         "- [MISSING_RULE_INPUTS] があり、かつユーザーが具体的な計算・判定を求めている場合は、推測せず不足している項目を丁寧に聞き返してください（ルール自体の説明を求められた場合は [RULE] を説明してください）。\n"
         "- [TABLE] や [DOC] の数値・条件・特例を正確に引用し、存在しない事実を補わないでください。"
     )
@@ -603,6 +659,7 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
             self.wfile.write(raw)
 
         def _proxy_stream(self, path: str, payload: dict[str, Any], kb_headers: dict[str, str]) -> None:
+            headers_sent = False
             try:
                 with state.upstream_open_stream(path, payload) as resp:
                     self.send_response(resp.status)
@@ -613,6 +670,7 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                     for k, v in kb_headers.items():
                         self.send_header(k, v)
                     self.end_headers()
+                    headers_sent = True
                     while True:
                         line = resp.readline()
                         if not line:
@@ -621,6 +679,9 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                         self.wfile.flush()
                     self.close_connection = True
             except urllib.error.HTTPError as e:
+                if headers_sent:
+                    self.close_connection = True
+                    return
                 raw = e.read()
                 self.send_response(e.code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -630,6 +691,9 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                 self.end_headers()
                 self.wfile.write(raw)
             except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if headers_sent:
+                    self.close_connection = True
+                    return
                 self._send_json(502, {"error": f"upstream unavailable: {e}"}, extra_headers=kb_headers)
 
     return KBHandler
@@ -657,13 +721,18 @@ def start_server(
 
     if watch:
         def _watch_loop() -> None:
+            last_logged_err: str | None = None
             while not stop_event.wait(watch_interval):
                 try:
                     state.check_watch_and_reindex()
+                    if state.last_watch_error is None:
+                        last_logged_err = None
                 except Exception as e:
                     err = f"{type(e).__name__}: {e}"
                     state.last_watch_error = err
-                    print(f"[kestrom serve --watch] reindex error: {err}", file=sys.stderr, flush=True)
+                    if err != last_logged_err:
+                        last_logged_err = err
+                        print(f"[kestrom serve --watch] reindex error: {err}", file=sys.stderr, flush=True)
 
         threading.Thread(target=_watch_loop, daemon=True, name="kestrom-kb-watch").start()
 
@@ -703,6 +772,14 @@ def serve_cli(*argv: str) -> None:
     allowed = {"127.0.0.1", "localhost", "::1", *extra_hosts}
     if args.host not in ("0.0.0.0", "::"):
         allowed.add(args.host.lower())
+
+    effective_key = args.api_key if args.api_key is not None else os.environ.get("KESTROM_SERVE_API_KEY")
+    if args.host in ("0.0.0.0", "::") and not effective_key:
+        print(
+            "[kestrom serve] warning: binding to all interfaces without --api-key / KESTROM_SERVE_API_KEY",
+            file=sys.stderr,
+            flush=True,
+        )
 
     state = GatewayState(
         args.kb_dir,

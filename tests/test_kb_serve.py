@@ -736,6 +736,175 @@ def test_watch_loop_records_and_recovers_error(tmp_path: Path) -> None:
         gw.server_close()
 
 
+def test_doc_id_move_and_swap_incremental_fresh_parity(tmp_path: Path) -> None:
+    import sqlite3
+
+    # 1. doc_id move: z.md changes X -> Y while new c.md claims X
+    kb_move = tmp_path / "kb_move"
+    kb_move.mkdir()
+    inc_move = tmp_path / "inc_move.sqlite"
+    fresh_move = tmp_path / "fresh_move.sqlite"
+    (kb_move / "z.md").write_text("---\nid: X\ntitle: Z old\n---\nold body\n", encoding="utf-8")
+    kb.build_index(kb_move, inc_move, use_dense=False)
+
+    (kb_move / "z.md").write_text("---\nid: Y\ntitle: Z new\n---\nnew body\n", encoding="utf-8")
+    (kb_move / "c.md").write_text("---\nid: X\ntitle: C new\n---\nc body\n", encoding="utf-8")
+    kb.build_index(kb_move, inc_move, use_dense=False)
+    kb.build_index(kb_move, fresh_move, use_dense=False)
+    kb.check_integrity(inc_move)
+
+    with sqlite3.connect(str(inc_move)) as c1, sqlite3.connect(str(fresh_move)) as c2:
+        r1 = sorted(c1.execute("SELECT doc_id, rel_path FROM documents").fetchall())
+        r2 = sorted(c2.execute("SELECT doc_id, rel_path FROM documents").fetchall())
+        assert r1 == r2 == [("X", "c.md"), ("Y", "z.md")]
+
+    # 2. doc_id swap: a.md (A <-> B) b.md
+    kb_swap = tmp_path / "kb_swap"
+    kb_swap.mkdir()
+    inc_swap = tmp_path / "inc_swap.sqlite"
+    fresh_swap = tmp_path / "fresh_swap.sqlite"
+    (kb_swap / "a.md").write_text("---\nid: A\ntitle: Doc A\n---\nbody a\n", encoding="utf-8")
+    (kb_swap / "b.md").write_text("---\nid: B\ntitle: Doc B\n---\nbody b\n", encoding="utf-8")
+    kb.build_index(kb_swap, inc_swap, use_dense=False)
+
+    (kb_swap / "a.md").write_text("---\nid: B\ntitle: Doc B now\n---\nbody b2\n", encoding="utf-8")
+    (kb_swap / "b.md").write_text("---\nid: A\ntitle: Doc A now\n---\nbody a2\n", encoding="utf-8")
+    kb.build_index(kb_swap, inc_swap, use_dense=False)
+    kb.build_index(kb_swap, fresh_swap, use_dense=False)
+    kb.check_integrity(inc_swap)
+
+    with sqlite3.connect(str(inc_swap)) as c1, sqlite3.connect(str(fresh_swap)) as c2:
+        r1 = sorted(c1.execute("SELECT doc_id, rel_path, body FROM documents").fetchall())
+        r2 = sorted(c2.execute("SELECT doc_id, rel_path, body FROM documents").fetchall())
+        assert r1 == r2
+
+
+def test_yaml_scalar_parity_no_global_mutation() -> None:
+    sample = (
+        "yn: [yes, no]\n"
+        "oct_like: 010\n"
+        "sexagesimal: 1:30\n"
+        "under_num: 1_000\n"
+        "iso_date: 2026-01-01\n"
+        "bools: [true, false]\n"
+        "sci_float: 1.5e2\n"
+    )
+    expected = {
+        "yn": ["yes", "no"],
+        "oct_like": 10,
+        "sexagesimal": "1:30",
+        "under_num": "1_000",
+        "iso_date": "2026-01-01",
+        "bools": [True, False],
+        "sci_float": 150.0,
+    }
+    assert kb._fallback_yaml_load(sample) == expected
+    assert kb.load_yaml(sample) == expected
+    try:
+        import yaml
+
+        # Ensure PyYAML's default SafeLoader wasn't globally mutated
+        assert yaml.safe_load("x: yes\ny: 010") == {"x": True, "y": 8}
+    except ImportError:
+        pass
+
+
+def test_grounding_exact_numbers_and_5000_digit_json() -> None:
+    rule = {
+        "inputs": {
+            "region": {"type": "enum", "choices": ["本州", "北海道・沖縄"], "aliases": {"東京": "本州"}},
+            "weight_kg": {"type": "number"},
+            "member": {"type": "enum", "choices": ["一般", "プレミアム"], "default": "一般"},
+            "order_yen": {"type": "int", "default": 0},
+        }
+    }
+    # Clause "第4条" and calendar year "2025年" must NOT ground weight_kg=4 or order_yen=202
+    g_false = serve._check_input_grounding(
+        rule,
+        {"region": "東京", "weight_kg": 4, "member": None, "order_yen": 202},
+        {"inputs": {"region": "本州", "weight_kg": 4, "member": "一般", "order_yen": 202}},
+        "第4条の配送規定について。2025年に東京へ送りたいです。",
+    )
+    assert g_false == {
+        "region": "user_literal",
+        "weight_kg": "unverified",
+        "member": "default",
+        "order_yen": "unverified",
+    }
+
+    # Exact numbers in user text must ground cleanly
+    g_true = serve._check_input_grounding(
+        rule,
+        {"region": "東京", "weight_kg": 7, "member": None, "order_yen": 3000},
+        {"inputs": {"region": "本州", "weight_kg": 7, "member": "一般", "order_yen": 3000}},
+        "東京へ7.0kg、購入金額3,000円で送ります。",
+    )
+    assert g_true == {
+        "region": "user_literal",
+        "weight_kg": "user_literal",
+        "member": "default",
+        "order_yen": "user_literal",
+    }
+
+    # >4300-digit integer in JSON must safely return None instead of raising ValueError
+    assert serve._extract_first_json_obj('{"n": ' + ("9" * 5000) + "}") is None
+
+
+def test_sse_midstream_error_does_not_inject_second_http_response(tmp_path: Path) -> None:
+    import socket
+
+    kb_dir = tmp_path / "kb_sse"
+    _write_sample_kb(kb_dir)
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False)
+
+    class _FakeStreamResp:
+        status = 200
+        headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def readline(self) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b'data: {"chunk": 1}\n\n'
+            raise OSError("upstream dropped mid-stream")
+
+    state.upstream_open_stream = lambda _path, _payload: _FakeStreamResp()  # type: ignore[method-assign]
+    gw, _, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=False)
+    try:
+        with socket.create_connection(("127.0.0.1", gw.server_address[1]), timeout=5) as sock:
+            body = json.dumps({"stream": True, "messages": [{"role": "user", "content": "リモートワークの上限は？"}]}).encode("utf-8")
+            req = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{gw.server_address[1]}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+            sock.sendall(req)
+            chunks = []
+            while True:
+                buf = sock.recv(4096)
+                if not buf:
+                    break
+                chunks.append(buf)
+        raw_http = b"".join(chunks).decode("utf-8", errors="replace")
+        assert 'data: {"chunk": 1}' in raw_http
+        assert "HTTP/1.1 502" not in raw_http
+        assert "upstream unavailable" not in raw_http
+    finally:
+        stop_ev.set()
+        gw.shutdown()
+        gw.server_close()
+
+
 def test_verify_license_boundary_clean() -> None:
     verify_dir = Path(__file__).resolve().parents[1] / "verify"
     for p in verify_dir.rglob("*.py"):
