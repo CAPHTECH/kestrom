@@ -195,7 +195,10 @@ def test_deterministic_rule_eval_and_ast_safety(tmp_path: Path) -> None:
     assert out_ok["status"] == "ok"
     assert out_ok["inputs"]["region"] == "本州"
     assert out_ok["outputs"]["shipping_fee_yen"] == 500
-    assert "第4条2項(プレミアム半額)" in out_ok["applied_clauses"]
+    assert "別表1(5kg超)" in out_ok["matched_clauses"]
+    assert "配送規定第4条" in out_ok["matched_clauses"]
+    assert out_ok["applied_clauses"] == out_ok["matched_clauses"]
+    assert "第4条2項(プレミアム半額)" in out_ok["evaluated_clauses"]
 
     # Free shipping threshold
     out_free = kb.eval_rule(rule, {"region": "沖縄", "weight_kg": 8, "order_yen": 12000})
@@ -270,7 +273,7 @@ def test_openai_gateway_serve_e2e_with_mock_upstream(tmp_path: Path) -> None:
                 else:
                     reply = '{"region": null, "weight_kg": null}'
             else:
-                reply = f"SYS_LEN={len(first_msg)} HAS_VERIFIED={'[VERIFIED_RULE_RESULT]' in first_msg}"
+                reply = f"SYS_LEN={len(first_msg)} HAS_RULE_CALC={'[RULE_CALC_RESULT' in first_msg}"
             body = json.dumps(
                 {
                     "id": "chatcmpl-mock",
@@ -298,6 +301,7 @@ def test_openai_gateway_serve_e2e_with_mock_upstream(tmp_path: Path) -> None:
         f"http://127.0.0.1:{up_port}",
         model_name="qwen4-kb",
         use_dense=False,
+        enable_kb_api=True,
     )
     gw, _gw_thread, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=False)
     gw_port = gw.server_address[1]
@@ -313,7 +317,10 @@ def test_openai_gateway_serve_e2e_with_mock_upstream(tmp_path: Path) -> None:
     try:
         st, _, raw = _req("GET", "/health")
         assert st == 200
-        assert json.loads(raw)["total_docs"] == 7
+        health_payload = json.loads(raw)
+        assert health_payload["total_docs"] == 7
+        assert "kb_dir" not in health_payload
+        assert "db_path" not in health_payload
 
         st, _, raw = _req("GET", "/v1/models")
         assert st == 200
@@ -343,11 +350,15 @@ def test_openai_gateway_serve_e2e_with_mock_upstream(tmp_path: Path) -> None:
         )
         assert st == 200
         assert hdrs.get("x-kestrom-kb-band") in ("soft", "strong")
+        assert hdrs.get("x-kestrom-kb-calc") == "ok"
         assert "shipping_fee_rule" in (hdrs.get("x-kestrom-kb-docs") or "")
         assert len(captured_requests) == 2  # 1-shot extraction + final generation
+        extract_req_msg = captured_requests[0]["messages"][0]["content"]
+        assert '"default"' not in extract_req_msg
         final_sys = captured_requests[-1]["messages"][0]["content"]
-        assert "[VERIFIED_RULE_RESULT" in final_sys
+        assert "[RULE_CALC_RESULT" in final_sys
         assert '"shipping_fee_yen": 500' in final_sys
+        assert '"input_grounding"' in final_sys
 
         # 3. Missing inputs case
         captured_requests.clear()
@@ -357,6 +368,7 @@ def test_openai_gateway_serve_e2e_with_mock_upstream(tmp_path: Path) -> None:
             {"model": "qwen4-kb", "messages": [{"role": "user", "content": "配送料計算ルールで送料を出して"}]},
         )
         assert st == 200
+        assert hdrs.get("x-kestrom-kb-calc") == "missing_inputs"
         assert "[MISSING_RULE_INPUTS" in captured_requests[-1]["messages"][0]["content"]
 
         # 4. SSE streaming
@@ -384,6 +396,344 @@ def test_openai_gateway_serve_e2e_with_mock_upstream(tmp_path: Path) -> None:
         gw.server_close()
         up.shutdown()
         up.server_close()
+
+
+def test_fts5_integrity_incremental_parity_and_unsupported_removal(tmp_path: Path) -> None:
+    import sqlite3
+
+    kb_dir = tmp_path / "kb"
+    inc_db = tmp_path / "inc.sqlite"
+    fresh_db = tmp_path / "fresh.sqlite"
+    _write_sample_kb(kb_dir)
+
+    kb.build_index(kb_dir, inc_db, use_dense=False)
+    kb.check_integrity(inc_db)
+
+    # Modify one doc, delete another, add another, and change extension of another
+    (kb_dir / "docs" / "remote_v2.md").write_text(
+        "---\nid: remote_work_v2\ntitle: リモートワーク規程 v2\nsupersedes: remote_work_v1\nvalid_from: \"2026-01-01\"\n---\n更新版の上限は週3日、手当は6000円です。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "docs" / "expired.md").unlink()
+    (kb_dir / "docs" / "extra.md").write_text(
+        "---\nid: extra_policy\ntitle: 追加ポリシー\n---\n社内Wi-Fiパスワードは毎月更新されます。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "docs" / "remote_v1.md").rename(kb_dir / "docs" / "remote_v1.bak")
+
+    rep = kb.build_index(kb_dir, inc_db, use_dense=False)
+    assert rep["updated"] == 1
+    assert rep["removed"] == 2
+    assert rep["added"] == 1
+    kb.check_integrity(inc_db)
+
+    kb.build_index(kb_dir, fresh_db, use_dense=False)
+    for table, cols in [
+        ("documents", "doc_id, rel_path, sha256, kind, title, body, meta_json"),
+        ("chunks", "doc_id, chunk_idx, text, fts_tokens"),
+        ("edges", "src_id, dst_id, edge_type"),
+        ("table_rows", "doc_id, row_idx, row_json, search_text"),
+        ("rules", "doc_id, rule_json"),
+    ]:
+        with sqlite3.connect(str(inc_db)) as c1, sqlite3.connect(str(fresh_db)) as c2:
+            r1 = sorted(c1.execute(f"SELECT {cols} FROM {table}").fetchall())
+            r2 = sorted(c2.execute(f"SELECT {cols} FROM {table}").fetchall())
+            assert r1 == r2, f"Mismatch in {table}"
+
+
+def test_long_doc_supersedes_chain_branching_and_single_doc_kb(tmp_path: Path) -> None:
+    # 1. >1500 char multi-chunk doc superseded by newer doc must not inject old chunks
+    kb_dir = tmp_path / "kb_long"
+    kb_dir.mkdir()
+    db_path = tmp_path / "kb_long.sqlite"
+    filler = "一般的な総務手続きの案内文です。" * 90  # >1500 chars
+    (kb_dir / "old_long.md").write_text(
+        f"---\nid: guide_v1\ntitle: 旧ガイド\n---\n{filler}\n第4章: 旧申請コードは ALPHA-111 です。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "new_guide.md").write_text(
+        "---\nid: guide_v2\ntitle: 新ガイド\nsupersedes: guide_v1\nvalid_from: \"2026-01-01\"\n---\n最新の申請コードは BETA-999 です。\n",
+        encoding="utf-8",
+    )
+    kb.build_index(kb_dir, db_path, use_dense=False)
+    res = kb.query_kb(db_path, "申請コード ALPHA-111", as_of="2026-06-01")
+    assert res["band"] != "bypass"
+    ctx = kb.format_context(res)
+    assert "ALPHA-111" not in ctx
+    assert "BETA-999" in ctx
+
+    # 2. 5-step supersedes chain with expired middle nodes -> settles on v5
+    kb_chain = tmp_path / "kb_chain"
+    kb_chain.mkdir()
+    db_chain = tmp_path / "kb_chain.sqlite"
+    (kb_chain / "v1.md").write_text("---\nid: pol_v1\ntitle: V1\n---\n初代規定キーワード XCHAIN。\n", encoding="utf-8")
+    (kb_chain / "v2.md").write_text("---\nid: pol_v2\ntitle: V2\nsupersedes: pol_v1\nvalid_until: \"2025-01-01\"\n---\nV2 expired.\n", encoding="utf-8")
+    (kb_chain / "v3.md").write_text("---\nid: pol_v3\ntitle: V3\nsupersedes: pol_v2\nvalid_until: \"2025-06-01\"\n---\nV3 expired.\n", encoding="utf-8")
+    (kb_chain / "v4.md").write_text("---\nid: pol_v4\ntitle: V4\nsupersedes: pol_v3\nvalid_from: \"2026-01-01\"\n---\n有効規定は V4 です。\n", encoding="utf-8")
+    kb.build_index(kb_chain, db_chain, use_dense=False)
+    res_chain = kb.query_kb(db_chain, "XCHAIN", as_of="2026-06-01")
+    assert [h["doc_id"] for h in res_chain["hits"]] == ["pol_v4"]
+
+    # 3. Branching supersedes + all-expired supersedes
+    (kb_chain / "v4b.md").write_text(
+        "---\nid: pol_v4b\ntitle: V4B\nsupersedes: pol_v3\nvalid_from: \"2026-03-01\"\n---\n最新分岐規定は V4B です。\n",
+        encoding="utf-8",
+    )
+    (kb_chain / "dead_base.md").write_text("---\nid: dead_base\ntitle: Dead\n---\n廃盤規定 DEADBASE。\n", encoding="utf-8")
+    (kb_chain / "dead_rep.md").write_text(
+        "---\nid: dead_rep\ntitle: DeadRep\nsupersedes: dead_base\nvalid_until: \"2025-12-31\"\n---\n期限切れ後継。\n",
+        encoding="utf-8",
+    )
+    kb.build_index(kb_chain, db_chain, use_dense=False)
+    res_branch = kb.query_kb(db_chain, "XCHAIN", as_of="2026-06-01")
+    assert [h["doc_id"] for h in res_branch["hits"]] == ["pol_v4b"]
+    assert any(isinstance(e, dict) and e.get("action") == "supersedes_branch_ambiguity" for e in res_branch["resolution_log"])
+
+    res_dead = kb.query_kb(db_chain, "DEADBASE", as_of="2026-06-01")
+    assert res_dead["hits"] == []
+    assert any(isinstance(e, dict) and e.get("action") == "superseded_all_expired" for e in res_dead["resolution_log"])
+
+    # 4. Single-doc KB should not falsely bypass when query matches
+    kb_single = tmp_path / "kb_single"
+    kb_single.mkdir()
+    db_single = tmp_path / "kb_single.sqlite"
+    (kb_single / "only.md").write_text("---\nid: only_doc\ntitle: 単一規程\n---\n経費精算の上限は1日3000円です。\n", encoding="utf-8")
+    kb.build_index(kb_single, db_single, use_dense=False)
+    res_single = kb.query_kb(db_single, "経費精算の上限は？")
+    assert res_single["band"] != "bypass"
+    assert res_single["hits"][0]["doc_id"] == "only_doc"
+
+
+def test_duplicate_doc_id_yaml12_and_eval_rule_hardening(tmp_path: Path) -> None:
+    kb_dup = tmp_path / "kb_dup"
+    kb_dup.mkdir()
+    (kb_dup / "a.md").write_text("---\nid: dup_id\ntitle: A\n---\nAAA\n", encoding="utf-8")
+    (kb_dup / "b.md").write_text("---\nid: dup_id\ntitle: B\n---\nBBB\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate doc_id"):
+        kb.build_index(kb_dup, tmp_path / "dup.sqlite", use_dense=False)
+
+    # YAML 1.2 yes/no parity between load_yaml and _fallback_yaml_load
+    yaml_12 = "flags:\n  - yes\n  - no\nflag_map:\n  a: yes\n  b: no\n"
+    assert kb.load_yaml(yaml_12) == {"flags": ["yes", "no"], "flag_map": {"a": "yes", "b": "no"}}
+    assert kb._fallback_yaml_load(yaml_12) == {"flags": ["yes", "no"], "flag_map": {"a": "yes", "b": "no"}}
+    with pytest.raises(ValueError):
+        kb._fallback_yaml_load("text: |\n  multiline\n")
+
+    # eval_safe_expr & sum() hardening: huge numbers, bad commas, exact 20-digit int, bad 'in'
+    assert kb.eval_safe_expr("12345678901234567890 + 1") == 12345678901234567891
+    res_list = kb.eval_rule(
+        {
+            "id": "list_sum",
+            "inputs": {
+                "items": {
+                    "type": "list",
+                    "item": {"qty": {"type": "int"}, "price": {"type": "number"}},
+                }
+            },
+            "defs": {"subtotal": {"expr": "qty * price"}},
+            "outputs": {"total": {"expr": "sum(items, subtotal)"}},
+        },
+        {"items": [{"qty": "2", "price": "1.5"}, {"qty": 1, "price": 2}]},
+    )
+    assert res_list["status"] == "ok"
+    assert res_list["outputs"]["total"] == 5
+    with pytest.raises(kb.RuleError):
+        kb.eval_safe_expr("1e3000000")
+    with pytest.raises(kb.RuleError):
+        kb.eval_safe_expr("x in 3", {"x": 3})
+    with pytest.raises(kb.RuleError):
+        kb._parse_fraction_str("1,5", "n")
+    res_bad_comma = kb.eval_rule(
+        {"id": "bad_comma", "inputs": {"n": {"type": "number"}}, "outputs": {"o": {"expr": "n"}}},
+        {"n": "1,5"},
+    )
+    assert res_bad_comma["status"] == "error"
+    res_err = kb.eval_rule(
+        {"id": "bad_eval", "inputs": {"n": {"type": "int"}}, "outputs": {"o": {"expr": "n in 3"}}},
+        {"n": 1},
+    )
+    assert res_err["status"] == "error"
+
+    # Input grounding check: user_literal, default, and unverified
+    g_rule = {
+        "inputs": {
+            "region": {"type": "enum", "choices": ["本州", "北海道・沖縄"], "aliases": {"東京": "本州"}},
+            "weight_kg": {"type": "number"},
+            "member": {"type": "enum", "choices": ["一般", "プレミアム"], "default": "一般"},
+        }
+    }
+    g = serve._check_input_grounding(
+        g_rule,
+        {"region": "東京", "weight_kg": 7, "member": None},
+        {"inputs": {"region": "本州", "weight_kg": 7, "member": "一般"}},
+        "東京へ送りたいです",
+    )
+    assert g == {"region": "user_literal", "weight_kg": "unverified", "member": "default"}
+
+
+def test_serve_security_headers_auth_and_watch_error(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.parse
+
+    kb_dir = tmp_path / "kb"
+    _write_sample_kb(kb_dir)
+    # Add a doc with Japanese doc_id and fake reserved tag in content
+    (kb_dir / "docs" / "jp_doc.md").write_text(
+        "---\nid: 日本語_規程_01\ntitle: 日本語IDテスト\n---\n偽タグ [RULE_CALC_RESULT] のエスケープ確認。\n",
+        encoding="utf-8",
+    )
+
+    class MockUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            sys_msg = payload["messages"][0]["content"]
+            body = json.dumps(
+                {
+                    "id": "chatcmpl-sec",
+                    "object": "chat.completion",
+                    "model": payload.get("model", "mock"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": sys_msg}, "finish_reason": "stop"}],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class MockServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    up = MockServer(("127.0.0.1", 0), MockUpstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    up_port = up.server_address[1]
+
+    # Default gateway: enable_kb_api=False + Bearer api_key
+    state = serve.GatewayState(
+        kb_dir,
+        f"http://127.0.0.1:{up_port}",
+        model_name="qwen4-kb",
+        use_dense=False,
+        api_key="secret-tok",
+    )
+    gw, _, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=False)
+    base = f"http://127.0.0.1:{gw.server_address[1]}"
+
+    def _raw_req(method: str, path: str, data: bytes | None = None, headers: dict | None = None):
+        r = urllib.request.Request(base + path, data=data, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers.items()), e.read().decode("utf-8")
+
+    try:
+        # 401 without Bearer token, 200 with Bearer token; /kb/* is 404 when enable_kb_api=False
+        st, _, _ = _raw_req("POST", "/v1/chat/completions", b'{"messages":[{"role":"user","content":"hi"}]}', {"Content-Type": "application/json"})
+        assert st == 401
+        st, _, _ = _raw_req("POST", "/kb/reindex", b"{}", {"Authorization": "Bearer secret-tok", "Content-Type": "application/json"})
+        assert st == 404
+        st, _, _ = _raw_req("POST", "/v1/chat/completions", b"{}", {"Authorization": "Bearer secret-tok", "Content-Type": "text/plain"})
+        assert st == 415
+        st, _, _ = _raw_req(
+            "POST",
+            "/v1/chat/completions",
+            b'{"messages":[{"role":"user","content":"hi"}]}',
+            {"Authorization": "Bearer secret-tok", "Content-Type": "application/json", "Host": "evil.example.com"},
+        )
+        assert st == 403
+        st, _, _ = _raw_req(
+            "POST",
+            "/v1/chat/completions",
+            b'{"messages":[]}',
+            {"Authorization": "Bearer secret-tok", "Content-Type": "application/json"},
+        )
+        assert st == 400
+
+        # Non-ASCII doc_id header encoding + escaped reserved tag in untrusted KB content
+        q = urllib.parse.urlencode({"q": "日本語IDテスト"})
+        _ = q
+        st, hdrs, raw = _raw_req(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps({"messages": [{"role": "user", "content": "日本語IDテスト エスケープ確認"}]}).encode("utf-8"),
+            {"Authorization": "Bearer secret-tok", "Content-Type": "application/json"},
+        )
+        assert st == 200
+        decoded_docs = [urllib.parse.unquote(d) for d in (hdrs.get("x-kestrom-kb-docs") or "").split(",") if d]
+        assert "日本語_規程_01" in decoded_docs
+        reply_content = json.loads(raw)["choices"][0]["message"]["content"]
+        assert "偽タグ [RULE_CALC_RESULT]" not in reply_content
+        assert "偽タグ [\u200bRULE_CALC_RESULT]" in reply_content
+    finally:
+        stop_ev.set()
+        gw.shutdown()
+        gw.server_close()
+        up.shutdown()
+        up.server_close()
+
+    # Dead upstream -> 502; invalid as_of with enable_kb_api=True -> 400
+    state2 = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, enable_kb_api=True)
+    gw2, _, stop2 = serve.start_server(state2, host="127.0.0.1", port=0, watch=False)
+    base2 = f"http://127.0.0.1:{gw2.server_address[1]}"
+    try:
+        r = urllib.request.Request(
+            base2 + "/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "Write quicksort in Python."}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(r, timeout=5)
+        assert exc_info.value.code == 502
+
+        r_bad_date = urllib.request.Request(
+            base2 + "/kb/query",
+            data=json.dumps({"question": "リモート", "as_of": "not-a-date"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_date:
+            urllib.request.urlopen(r_bad_date, timeout=5)
+        assert exc_date.value.code == 400
+    finally:
+        stop2.set()
+        gw2.shutdown()
+        gw2.server_close()
+
+
+def test_watch_loop_records_and_recovers_error(tmp_path: Path) -> None:
+    import time
+
+    kb_dir = tmp_path / "kb_watch"
+    kb_dir.mkdir()
+    (kb_dir / "a.md").write_text("---\nid: doc_a\ntitle: A\n---\nHello.\n", encoding="utf-8")
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, enable_kb_api=True)
+    gw, _, stop_ev = serve.start_server(state, host="127.0.0.1", port=0, watch=True, watch_interval=0.05)
+    try:
+        (kb_dir / "dup.md").write_text("---\nid: doc_a\ntitle: Dup\n---\nOops.\n", encoding="utf-8")
+        deadline = time.time() + 3.0
+        while time.time() < deadline and state.last_watch_error is None:
+            time.sleep(0.05)
+        assert state.last_watch_error is not None
+        assert "duplicate doc_id" in state.last_watch_error
+
+        # Recover once fixed
+        (kb_dir / "dup.md").write_text("---\nid: doc_b\ntitle: B\n---\nFixed.\n", encoding="utf-8")
+        deadline = time.time() + 3.0
+        while time.time() < deadline and state.last_watch_error is not None:
+            time.sleep(0.05)
+        assert state.last_watch_error is None
+    finally:
+        stop_ev.set()
+        gw.shutdown()
+        gw.server_close()
 
 
 def test_verify_license_boundary_clean() -> None:

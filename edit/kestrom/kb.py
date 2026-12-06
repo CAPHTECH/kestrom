@@ -7,7 +7,7 @@ optional cross-encoder reranking, deterministic post-retrieval graph resolution 
 Fraction-based rule evaluation.
 
 Commands (Experimental):
-  kestrom kb index KB_DIR DB_PATH [--embed-model MODEL] [--no-dense] [--json]
+  kestrom kb index KB_DIR DB_PATH [--embed-model MODEL] [--no-dense]
       build or incrementally update the SQLite knowledge index from KB_DIR
   kestrom kb query DB_PATH QUESTION [--top-k N] [--as-of DATE] [--embed-model MODEL] [--rerank-model MODEL] [--low F] [--high F]
       query the knowledge index with hybrid retrieval, post-retrieval graph resolution, and 3-band gating
@@ -219,6 +219,8 @@ def _fallback_yaml_load(text: str) -> Any:
             idx += 1
             v_s = v.strip()
             if v_s:
+                if v_s in ("|", "|-", "|+", ">", ">-", ">+") or v_s.startswith("&") or v_s.startswith("*"):
+                    raise ValueError(f"unsupported YAML syntax in fallback parser: {v_s!r}; install pyyaml")
                 mapping[key] = _parse_scalar(v_s)
             elif idx < len(raw_lines) and raw_lines[idx][0] > indent:
                 sub, idx = parse_block(idx, indent + 1)
@@ -235,11 +237,23 @@ def _fallback_yaml_load(text: str) -> Any:
 
 
 def load_yaml(text: str) -> Any:
-    """Parse YAML via PyYAML if installed, else use built-in subset parser."""
+    """Parse YAML via PyYAML (YAML 1.2 bool rules) if installed, else built-in subset parser."""
     try:
         import yaml
 
-        loaded = yaml.safe_load(text)
+        class _YAML12SafeLoader(yaml.SafeLoader):
+            pass
+
+        for ch, resolvers in list(_YAML12SafeLoader.yaml_implicit_resolvers.items()):
+            _YAML12SafeLoader.yaml_implicit_resolvers[ch] = [
+                (tag, pat) for tag, pat in resolvers if tag != "tag:yaml.org,2002:bool"
+            ]
+        _YAML12SafeLoader.add_implicit_resolver(
+            "tag:yaml.org,2002:bool",
+            re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+            list("tTfF"),
+        )
+        loaded = yaml.load(text, Loader=_YAML12SafeLoader)
         return {} if loaded is None else loaded
     except ImportError:
         return _fallback_yaml_load(text)
@@ -634,9 +648,9 @@ def _parse_rule_entry(data: dict[str, Any], rel: str, path: Path) -> tuple[str, 
 
 
 def _delete_doc(conn: sqlite3.Connection, doc_id: str) -> None:
-    row_ids = [r[0] for r in conn.execute("SELECT chunk_id FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()]
-    for cid in row_ids:
-        conn.execute("INSERT INTO chunks_fts(chunks_fts, rowid, fts_tokens) VALUES ('delete', ?, '')", (cid,))
+    row_items = conn.execute("SELECT chunk_id, fts_tokens FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()
+    for cid, fts_tok in row_items:
+        conn.execute("INSERT INTO chunks_fts(chunks_fts, rowid, fts_tokens) VALUES ('delete', ?, ?)", (cid, fts_tok))
     conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
     conn.execute("DELETE FROM edges WHERE src_id = ?", (doc_id,))
     conn.execute("DELETE FROM table_rows WHERE doc_id = ?", (doc_id,))
@@ -644,20 +658,41 @@ def _delete_doc(conn: sqlite3.Connection, doc_id: str) -> None:
     conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
 
 
-def _resolve_target_ids(conn: sqlite3.Connection) -> None:
-    """Normalize edge dst_id values matching document stems to canonical doc_ids."""
+def _rebuild_edges(conn: sqlite3.Connection) -> None:
+    """Rebuild and normalize all graph edges from stored documents.meta_json."""
+    conn.execute("DELETE FROM edges")
     rows = conn.execute("SELECT doc_id, meta_json FROM documents").fetchall()
     known = {r[0] for r in rows}
     stem_map: dict[str, list[str]] = {}
+    metas: list[tuple[str, dict[str, Any]]] = []
     for doc_id, mjson in rows:
         meta = json.loads(mjson)
+        metas.append((doc_id, meta))
         stem = meta.get("stem")
         if stem:
             stem_map.setdefault(stem, []).append(doc_id)
-    edges = conn.execute("SELECT rowid, src_id, dst_id, edge_type FROM edges").fetchall()
-    for rowid, _src, dst, _et in edges:
-        if dst not in known and dst in stem_map and len(stem_map[dst]) == 1:
-            conn.execute("UPDATE edges SET dst_id = ? WHERE rowid = ?", (stem_map[dst][0], rowid))
+    for doc_id, meta in metas:
+        for edge_type in ("supersedes", "exception_of"):
+            for target in meta.get(edge_type) or []:
+                dst = target
+                if dst not in known and dst in stem_map and len(stem_map[dst]) == 1:
+                    dst = stem_map[dst][0]
+                conn.execute(
+                    "INSERT INTO edges(src_id, dst_id, edge_type) VALUES (?, ?, ?)",
+                    (doc_id, dst, edge_type),
+                )
+
+
+def check_integrity(db_path: str | Path) -> None:
+    """Verify SQLite and FTS5 index integrity; raises sqlite3.DatabaseError on corruption."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        res = conn.execute("PRAGMA integrity_check").fetchone()
+        if not res or res[0] != "ok":
+            raise sqlite3.DatabaseError(f"SQLite integrity check failed: {res}")
+        conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('integrity-check')")
+    finally:
+        conn.close()
 
 
 def build_index(
@@ -717,6 +752,9 @@ def build_index(
         if active_embed and embedder is None:
             embedder = Embedder(active_embed)
 
+        seen_ids: dict[str, str] = {}
+        to_write: list[tuple[str, str, str, dict[str, Any], str, list[str], list[dict[str, Any]], dict[str, Any] | None]] = []
+
         for rel, path in current_files.items():
             raw_bytes = path.read_bytes()
             sidecar_bytes = b""
@@ -727,15 +765,28 @@ def build_index(
             full_sha = hashlib.sha256(raw_bytes + sidecar_bytes).hexdigest()
 
             if rel in existing and existing[rel][1] == full_sha and not force_reembed:
+                doc_id = existing[rel][0]
+                if doc_id in seen_ids:
+                    raise ValueError(f"duplicate doc_id {doc_id!r}: {seen_ids[doc_id]} and {rel}")
+                seen_ids[doc_id] = rel
                 unchanged += 1
                 continue
 
             parsed = _classify_and_parse(path, kb_root)
             if parsed is None:
+                if rel in existing:
+                    _delete_doc(conn, existing[rel][0])
+                    removed += 1
                 continue
             kind, meta, body, chunk_texts, row_records, rule_dict = parsed
             doc_id = meta["id"]
+            if doc_id in seen_ids:
+                raise ValueError(f"duplicate doc_id {doc_id!r}: {seen_ids[doc_id]} and {rel}")
+            seen_ids[doc_id] = rel
+            to_write.append((rel, full_sha, kind, meta, body, chunk_texts, row_records, rule_dict))
 
+        for rel, full_sha, kind, meta, body, chunk_texts, row_records, rule_dict in to_write:
+            doc_id = meta["id"]
             if rel in existing:
                 old_id = existing[rel][0]
                 _delete_doc(conn, old_id)
@@ -751,10 +802,6 @@ def build_index(
                 "INSERT INTO documents(doc_id, rel_path, sha256, kind, title, body, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (doc_id, rel, full_sha, kind, meta["title"], body, json.dumps(meta, ensure_ascii=False)),
             )
-            for target in meta["supersedes"]:
-                conn.execute("INSERT INTO edges(src_id, dst_id, edge_type) VALUES (?, ?, 'supersedes')", (doc_id, target))
-            for target in meta["exception_of"]:
-                conn.execute("INSERT INTO edges(src_id, dst_id, edge_type) VALUES (?, ?, 'exception_of')", (doc_id, target))
             for rr in row_records:
                 conn.execute(
                     "INSERT INTO table_rows(doc_id, row_idx, row_json, search_text) VALUES (?, ?, ?, ?)",
@@ -782,7 +829,8 @@ def build_index(
             for (cid, _), vec in zip(pending_embed, vecs):
                 conn.execute("UPDATE chunks SET emb = ? WHERE chunk_id = ?", (vec.tobytes(), cid))
 
-        _resolve_target_ids(conn)
+        if added or updated or removed:
+            _rebuild_edges(conn)
         conn.commit()
         total_docs = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
         total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
@@ -805,6 +853,39 @@ def build_index(
 # ---------- Deterministic Rule Evaluator & Safe Expression Calculator ----------
 
 from fractions import Fraction  # noqa: E402
+
+MAX_NUM_STR_LEN = 64
+MAX_NUM_EXP = 100
+MAX_RESULT_DIGITS = 1000
+_MAX_RESULT_BOUND = 10**MAX_RESULT_DIGITS
+_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_EXP_RE = re.compile(r"[eE]([+-]?\d+)$")
+
+
+def _check_fraction(val: Fraction) -> Fraction:
+    if abs(val.numerator) >= _MAX_RESULT_BOUND or abs(val.denominator) >= _MAX_RESULT_BOUND:
+        raise RuleError("numeric magnitude exceeds precision bound")
+    return val
+
+
+def _parse_fraction_str(raw: str, name: str = "value") -> Fraction:
+    s = unicodedata.normalize("NFKC", str(raw)).strip()
+    if not s or len(s) > MAX_NUM_STR_LEN:
+        raise RuleError(f"{name}: numeric literal missing or exceeds max length ({MAX_NUM_STR_LEN})")
+    if _THOUSANDS_RE.fullmatch(s):
+        s = s.replace(",", "")
+    m_exp = _EXP_RE.search(s)
+    if m_exp:
+        try:
+            exp_val = int(m_exp.group(1))
+        except ValueError as e:
+            raise RuleError(f"{name}: invalid exponent in {raw!r}") from e
+        if abs(exp_val) > MAX_NUM_EXP:
+            raise RuleError(f"{name}: exponent {exp_val} exceeds limit ({MAX_NUM_EXP})")
+    try:
+        return _check_fraction(Fraction(s))
+    except (ValueError, ZeroDivisionError) as e:
+        raise RuleError(f"{name}: invalid number {raw!r}") from e
 
 
 def _parse_expr(src: str) -> ast.Expression:
@@ -875,8 +956,12 @@ def _eval_ast(node: ast.AST, get: Any, src: str) -> Any:
         return _eval_ast(node.body, get, src)
     if isinstance(node, ast.Constant):
         if isinstance(node.value, float):
+            if not math.isfinite(node.value):
+                raise RuleError(f"non-finite float in {src!r}")
             seg = ast.get_source_segment(src, node)
-            return Fraction(seg if seg is not None else str(node.value))
+            return _parse_fraction_str(seg if seg is not None else str(node.value), "literal")
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return _check_fraction(Fraction(node.value))
         return node.value
     if isinstance(node, ast.Name):
         if node.id in ("true", "True"):
@@ -888,22 +973,22 @@ def _eval_ast(node: ast.AST, get: Any, src: str) -> Any:
         v = _eval_ast(node.operand, get, src)
         if isinstance(node.op, ast.Not):
             return not bool(v)
-        return -_num(v) if isinstance(node.op, ast.USub) else _num(v)
+        return _check_fraction(-_num(v) if isinstance(node.op, ast.USub) else _num(v))
     if isinstance(node, ast.BinOp):
         a, b = _num(_eval_ast(node.left, get, src)), _num(_eval_ast(node.right, get, src))
         if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and b == 0:
             raise RuleError(f"division by zero in {src!r}")
         if isinstance(node.op, ast.Add):
-            return a + b
+            return _check_fraction(a + b)
         if isinstance(node.op, ast.Sub):
-            return a - b
+            return _check_fraction(a - b)
         if isinstance(node.op, ast.Mult):
-            return a * b
+            return _check_fraction(a * b)
         if isinstance(node.op, ast.Div):
-            return a / b
+            return _check_fraction(a / b)
         if isinstance(node.op, ast.FloorDiv):
-            return Fraction(math.floor(a / b))
-        return a % b
+            return _check_fraction(Fraction(math.floor(a / b)))
+        return _check_fraction(a % b)
     if isinstance(node, ast.BoolOp):
         if isinstance(node.op, ast.And):
             return all(bool(_eval_ast(v, get, src)) for v in node.values)
@@ -913,6 +998,10 @@ def _eval_ast(node: ast.AST, get: Any, src: str) -> Any:
         for op, right_node in zip(node.ops, node.comparators):
             right = _eval_ast(right_node, get, src)
             if isinstance(op, (ast.In, ast.NotIn)):
+                if not isinstance(right, (list, tuple, str)):
+                    raise RuleError(f"membership test requires list, tuple, or str in {src!r}")
+                if isinstance(right, str) and not isinstance(left, str):
+                    raise RuleError(f"string membership requires str left operand in {src!r}")
                 ok = left in right
                 ok = ok if isinstance(op, ast.In) else not ok
             elif isinstance(op, (ast.Eq, ast.NotEq)):
@@ -932,24 +1021,24 @@ def _eval_ast(node: ast.AST, get: Any, src: str) -> Any:
     if isinstance(node, ast.Call):
         fname = node.func.id
         if fname == "sum":
-            return get(node.args[0].id, each=node.args[1].id)
+            return _check_fraction(get(node.args[0].id, each=node.args[1].id))
         fargs = [_eval_ast(a, get, src) for a in node.args]
         if fname == "reject":
             raise Rejected(str(fargs[0]))
         if fname in ("min", "max"):
             if not fargs:
                 raise RuleError(f"{fname}() requires arguments in {src!r}")
-            return {"min": min, "max": max}[fname](_num(x) for x in fargs)
+            return _check_fraction({"min": min, "max": max}[fname](_num(x) for x in fargs))
         if fname in ("round_down", "round_up"):
             x, unit = _num(fargs[0]), _num(fargs[1])
             if unit <= 0:
                 raise RuleError(f"{fname} unit must be positive in {src!r}")
             k = math.floor(x / unit) if fname == "round_down" else math.ceil(x / unit)
-            return Fraction(k) * unit
+            return _check_fraction(Fraction(k) * unit)
         x = _num(fargs[0])
         if fname == "abs":
-            return abs(x)
-        return Fraction({"floor": math.floor, "ceil": math.ceil, "trunc": math.trunc}[fname](x))
+            return _check_fraction(abs(x))
+        return _check_fraction(Fraction({"floor": math.floor, "ceil": math.ceil, "trunc": math.trunc}[fname](x)))
     raise RuleError(f"cannot evaluate {type(node).__name__} in {src!r}")
 
 
@@ -993,25 +1082,35 @@ def _coerce_input(name: str, val: Any, spec: dict[str, Any]) -> Any:
         if isinstance(val, bool):
             raise RuleError(f"{name}: expected int, got bool")
         if isinstance(val, int):
+            _check_fraction(Fraction(val))
             return int(val)
-        s = unicodedata.normalize("NFKC", str(val)).replace(",", "").strip()
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise RuleError(f"{name}: non-finite float {val!r}")
+            f = _parse_fraction_str(str(val), name)
+            if f.denominator != 1:
+                raise RuleError(f"{name}: expected integer, got {val!r}")
+            return int(f.numerator)
+        s = unicodedata.normalize("NFKC", str(val)).strip()
         if spec.get("unit"):
             s = re.sub(re.escape(str(spec["unit"])) + r"\s*$", "", s).strip()
-        if re.fullmatch(r"[+-]?\d+(?:\.0+)?", s):
-            return int(float(s))
-        raise RuleError(f"{name}: invalid int value {val!r}")
+        f = _parse_fraction_str(s, name)
+        if f.denominator != 1:
+            raise RuleError(f"{name}: expected integer, got {val!r}")
+        return int(f.numerator)
     if typ in ("number", "float", "decimal"):
         if isinstance(val, bool):
             raise RuleError(f"{name}: expected number, got bool")
         if isinstance(val, (int, Fraction)):
-            return Fraction(val)
-        s = unicodedata.normalize("NFKC", str(val)).replace(",", "").strip()
+            return _check_fraction(Fraction(val))
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise RuleError(f"{name}: non-finite float {val!r}")
+            return _parse_fraction_str(str(val), name)
+        s = unicodedata.normalize("NFKC", str(val)).strip()
         if spec.get("unit"):
             s = re.sub(re.escape(str(spec["unit"])) + r"\s*$", "", s).strip()
-        try:
-            return Fraction(s)
-        except (ValueError, ZeroDivisionError) as e:
-            raise RuleError(f"{name}: invalid number {val!r}") from e
+        return _parse_fraction_str(s, name)
     if typ in ("bool", "boolean"):
         if isinstance(val, bool):
             return val
@@ -1037,7 +1136,7 @@ def _coerce_input(name: str, val: Any, spec: dict[str, Any]) -> Any:
     if typ == "list":
         if not isinstance(val, list) or not all(isinstance(x, dict) for x in val):
             raise RuleError(f"{name}: expected list of objects")
-        return val
+        return [dict(x) for x in val]
     return val
 
 
@@ -1047,12 +1146,17 @@ class _RuleRunner:
         self.args = args
         self.memo: dict[str, Any] = {}
         self.stack: list[str] = []
-        self.applied: list[str] = []
+        self.matched_clauses: list[str] = []
+        self.evaluated_clauses: list[str] = []
         self.trace: list[dict[str, Any]] = []
 
-    def add_clause(self, cid: str | None) -> None:
-        if cid and cid not in self.applied:
-            self.applied.append(cid)
+    def add_matched_clause(self, cid: str | None) -> None:
+        if cid and cid not in self.matched_clauses:
+            self.matched_clauses.append(cid)
+
+    def add_evaluated_clause(self, cid: str | None) -> None:
+        if cid and cid not in self.evaluated_clauses:
+            self.evaluated_clauses.append(cid)
 
     def get(self, name: str, each: str | None = None) -> Any:
         if each is not None:
@@ -1071,10 +1175,16 @@ class _RuleRunner:
             val = self.args[name]
         elif name in defs:
             d = defs[name]
-            expr = d["expr"] if isinstance(d, dict) else str(d)
-            clause = d.get("clause") or d.get("rule") if isinstance(d, dict) else None
+            if isinstance(d, dict):
+                if "expr" not in d:
+                    raise RuleError(f"def {name!r} missing 'expr'")
+                expr = str(d["expr"])
+                clause = d.get("clause") or d.get("rule")
+            else:
+                expr = str(d)
+                clause = None
             val = _eval_ast(_parse_expr(expr), self.get, expr)
-            self.add_clause(clause)
+            self.add_evaluated_clause(clause)
             self.trace.append({"name": name, "clause": clause, "value": _json_num(val)})
         elif name in tables:
             val = self.eval_table(name)
@@ -1088,11 +1198,34 @@ class _RuleRunner:
         key = f"sum({list_name},{def_name})"
         if key not in self.memo:
             total = Fraction(0)
+            inputs_spec = self.rule.get("inputs") or {}
+            list_meta = inputs_spec.get(list_name)
+            item_spec = (list_meta.get("item") or list_meta.get("fields") or {}) if isinstance(list_meta, dict) else {}
             for idx, item in enumerate(self.get(list_name)):
-                sub = _RuleRunner(self.rule, {**self.args, **item})
-                total += _num(sub.get(def_name))
-                for c in sub.applied:
-                    self.add_clause(c)
+                coerced_item: dict[str, Any] = {}
+                for ik, iv in item.items():
+                    ik_spec = item_spec.get(ik) or inputs_spec.get(ik)
+                    if isinstance(ik_spec, dict):
+                        coerced_item[ik] = _coerce_input(ik, iv, ik_spec)
+                    elif isinstance(iv, float):
+                        if not math.isfinite(iv):
+                            raise RuleError(f"{ik}: non-finite float {iv!r}")
+                        coerced_item[ik] = _parse_fraction_str(str(iv), ik)
+                    elif isinstance(iv, int) and not isinstance(iv, bool):
+                        coerced_item[ik] = _check_fraction(Fraction(iv))
+                    else:
+                        coerced_item[ik] = iv
+                sub_args = {**self.args, **coerced_item}
+                sub = _RuleRunner(self.rule, sub_args)
+                # Ensure item keys are accessible even if not declared in top-level inputs
+                for ik, iv in coerced_item.items():
+                    if ik not in inputs_spec:
+                        sub.memo[ik] = iv
+                total = _check_fraction(total + _num(sub.get(def_name)))
+                for c in sub.matched_clauses:
+                    self.add_matched_clause(c)
+                for c in sub.evaluated_clauses:
+                    self.add_evaluated_clause(c)
                 for tr in sub.trace:
                     self.trace.append({**tr, "item": f"{list_name}[{idx}]"})
             self.memo[key] = total
@@ -1100,34 +1233,42 @@ class _RuleRunner:
 
     def eval_table(self, name: str) -> Any:
         tbl = (self.rule.get("tables") or {})[name]
+        if not isinstance(tbl, dict):
+            raise RuleError(f"table {name!r} must be an object")
         if "cases" in tbl:
-            for idx, case in enumerate(tbl["cases"]):
+            for idx, case in enumerate(tbl["cases"] or []):
+                if not isinstance(case, dict) or "value" not in case:
+                    raise RuleError(f"table {name!r} case {idx} missing 'value'")
                 when = str(case.get("when", "true"))
                 if _eval_ast(_parse_expr(when), self.get, when):
                     val_expr = str(case["value"])
                     val = _eval_ast(_parse_expr(val_expr), self.get, val_expr)
                     clause = case.get("clause") or case.get("rule") or tbl.get("clause") or tbl.get("rule")
-                    self.add_clause(clause)
+                    self.add_matched_clause(clause)
                     self.trace.append({"table": name, "case": idx, "clause": clause, "value": _json_num(val)})
                     return val
             raise RuleError(f"table {name!r}: no case matched")
 
+        if "key" not in tbl:
+            raise RuleError(f"table {name!r} missing 'key' or 'cases'")
         key_expr = str(tbl["key"])
         k = _num(_eval_ast(_parse_expr(key_expr), self.get, key_expr))
         for idx, row in enumerate(tbl.get("rows") or []):
+            if not isinstance(row, dict) or "value" not in row:
+                raise RuleError(f"table {name!r} row {idx} missing 'value'")
             lo, hi = row.get("lo"), row.get("hi")
             if lo is not None:
-                lo_f = Fraction(str(lo))
+                lo_f = _parse_fraction_str(str(lo), f"{name}.rows[{idx}].lo")
                 if k < lo_f or (k == lo_f and not row.get("lo_incl", True)):
                     continue
             if hi is not None:
-                hi_f = Fraction(str(hi))
+                hi_f = _parse_fraction_str(str(hi), f"{name}.rows[{idx}].hi")
                 if k > hi_f or (k == hi_f and not row.get("hi_incl", True)):
                     continue
             val_expr = str(row["value"])
             val = _eval_ast(_parse_expr(val_expr), lambda n, **kw: k if n == "x" else self.get(n, **kw), val_expr)
             clause = row.get("clause") or row.get("rule") or tbl.get("clause") or tbl.get("rule")
-            self.add_clause(clause)
+            self.add_matched_clause(clause)
             self.trace.append({"table": name, "key": _json_num(k), "row": idx, "clause": clause, "value": _json_num(val)})
             return val
         raise RuleError(f"table {name!r}: no row for key {_json_num(k)}")
@@ -1160,7 +1301,7 @@ def eval_rule(rule: dict[str, Any], raw_args: dict[str, Any]) -> dict[str, Any]:
                 continue
         try:
             normalized[name] = _coerce_input(name, val, spec)
-        except RuleError as e:
+        except (RuleError, TypeError, ValueError, OverflowError, ArithmeticError) as e:
             errors.append(str(e))
 
     if errors:
@@ -1177,15 +1318,21 @@ def eval_rule(rule: dict[str, Any], raw_args: dict[str, Any]) -> dict[str, Any]:
 
     runner = _RuleRunner(rule, normalized)
     if rule.get("clause"):
-        runner.add_clause(str(rule["clause"]))
+        runner.add_matched_clause(str(rule["clause"]))
 
     try:
         out_values: dict[str, Any] = {}
         for out_name, out_spec in (rule.get("outputs") or {}).items():
-            expr = out_spec["expr"] if isinstance(out_spec, dict) else str(out_spec)
-            clause = out_spec.get("clause") or out_spec.get("rule") if isinstance(out_spec, dict) else None
+            if isinstance(out_spec, dict):
+                if "expr" not in out_spec:
+                    raise RuleError(f"output {out_name!r} missing 'expr'")
+                expr = str(out_spec["expr"])
+                clause = out_spec.get("clause") or out_spec.get("rule")
+            else:
+                expr = str(out_spec)
+                clause = None
             val = _eval_ast(_parse_expr(expr), runner.get, expr)
-            runner.add_clause(clause)
+            runner.add_evaluated_clause(clause)
             out_values[out_name] = _json_num(val)
         return {
             "status": "ok",
@@ -1193,7 +1340,9 @@ def eval_rule(rule: dict[str, Any], raw_args: dict[str, Any]) -> dict[str, Any]:
             "title": rule.get("title", rule_id),
             "inputs": {k: _json_num(v) for k, v in normalized.items()},
             "outputs": out_values,
-            "applied_clauses": runner.applied,
+            "matched_clauses": runner.matched_clauses,
+            "evaluated_clauses": runner.evaluated_clauses,
+            "applied_clauses": runner.matched_clauses,
             "trace": runner.trace,
         }
     except Rejected as e:
@@ -1202,9 +1351,11 @@ def eval_rule(rule: dict[str, Any], raw_args: dict[str, Any]) -> dict[str, Any]:
             "rule_id": rule_id,
             "title": rule.get("title", rule_id),
             "reason": str(e),
-            "applied_clauses": runner.applied,
+            "matched_clauses": runner.matched_clauses,
+            "evaluated_clauses": runner.evaluated_clauses,
+            "applied_clauses": runner.matched_clauses,
         }
-    except RuleError as e:
+    except (RuleError, TypeError, ValueError, KeyError, OverflowError, ArithmeticError) as e:
         return {"status": "error", "rule_id": rule_id, "error": str(e)}
 
 
@@ -1237,34 +1388,73 @@ def resolve_graph(
     """
     res_log: list[dict[str, Any]] = []
 
-    def latest_valid_successor(doc_id: str) -> str | None:
-        """Walk forward along supersedes edges to the newest valid node."""
+    def classify_successors(doc_id: str) -> tuple[str | None, bool]:
+        """Walk all supersedes descendants (ignoring intermediate expiration) and return (chosen_valid_leaf, has_activated_descendant)."""
         visited: set[str] = {doc_id}
         queue = list(superseded_by.get(doc_id, []))
-        valid_leaves: list[str] = []
+        descendants: list[str] = []
         while queue:
             nxt = queue.pop(0)
             if nxt in visited or nxt not in docs_by_id:
                 continue
             visited.add(nxt)
-            children = [c for c in superseded_by.get(nxt, []) if c in docs_by_id and c not in visited]
-            has_valid_child = False
-            for c in children:
-                if _is_valid_as_of(docs_by_id[c]["meta"], as_of) or any(
-                    _is_valid_as_of(docs_by_id[gc]["meta"], as_of) for gc in superseded_by.get(c, []) if gc in docs_by_id
-                ):
-                    queue.append(c)
-                    has_valid_child = True
-            if not has_valid_child and _is_valid_as_of(docs_by_id[nxt]["meta"], as_of):
-                valid_leaves.append(nxt)
-        return valid_leaves[-1] if valid_leaves else None
+            descendants.append(nxt)
+            for child in superseded_by.get(nxt, []):
+                if child not in visited and child in docs_by_id:
+                    queue.append(child)
+
+        if not descendants:
+            return None, False
+
+        activated = [
+            d
+            for d in descendants
+            if not docs_by_id[d]["meta"].get("valid_from") or str(docs_by_id[d]["meta"]["valid_from"]) <= as_of
+        ]
+        valid_desc = [d for d in descendants if _is_valid_as_of(docs_by_id[d]["meta"], as_of)]
+        if not valid_desc:
+            return None, bool(activated)
+
+        valid_set = set(valid_desc)
+
+        def has_valid_downstream(node_id: str) -> bool:
+            seen = {node_id}
+            q = list(superseded_by.get(node_id, []))
+            while q:
+                c = q.pop(0)
+                if c in seen or c not in docs_by_id:
+                    continue
+                seen.add(c)
+                if c in valid_set:
+                    return True
+                q.extend(superseded_by.get(c, []))
+            return False
+
+        terminals = [d for d in valid_desc if not has_valid_downstream(d)]
+        if len(terminals) > 1:
+            terminals_sorted = sorted(
+                terminals,
+                key=lambda d: (str(docs_by_id[d]["meta"].get("valid_from") or ""), d),
+                reverse=True,
+            )
+            chosen = terminals_sorted[0]
+            res_log.append(
+                {
+                    "action": "supersedes_branch_ambiguity",
+                    "from": doc_id,
+                    "candidates": terminals_sorted,
+                    "chosen": chosen,
+                }
+            )
+            return chosen, True
+        return terminals[0], True
 
     merged: dict[str, dict[str, Any]] = {}
     for cand in candidates:
         did = cand["doc_id"]
         if did not in docs_by_id:
             continue
-        succ = latest_valid_successor(did)
+        succ, has_activated = classify_successors(did)
         if succ and succ != did:
             res_log.append({"action": "supersedes_replace", "from": did, "to": succ})
             did = succ
@@ -1276,6 +1466,10 @@ def resolve_graph(
                 "meta": docs_by_id[succ]["meta"],
                 "replaced_from": cand["doc_id"],
             }
+            cand_entry.pop("chunk_text", None)
+        elif has_activated:
+            res_log.append({"action": "superseded_all_expired", "doc_id": did, "as_of": as_of})
+            continue
         else:
             if not _is_valid_as_of(docs_by_id[did]["meta"], as_of):
                 res_log.append({"action": "expired_drop", "doc_id": did, "as_of": as_of})
@@ -1295,18 +1489,24 @@ def resolve_graph(
         for exc_id in exceptions_for.get(hit["doc_id"], []):
             if count >= max_exceptions_per_doc:
                 break
-            succ_exc = latest_valid_successor(exc_id) or exc_id
-            if succ_exc in existing_ids or succ_exc not in docs_by_id:
+            succ_exc, has_act_exc = classify_successors(exc_id)
+            if succ_exc:
+                target_exc = succ_exc
+            elif has_act_exc:
                 continue
-            exc_doc = docs_by_id[succ_exc]
+            else:
+                target_exc = exc_id
+            if target_exc in existing_ids or target_exc not in docs_by_id:
+                continue
+            exc_doc = docs_by_id[target_exc]
             if not _is_valid_as_of(exc_doc["meta"], as_of):
                 continue
-            existing_ids.add(succ_exc)
+            existing_ids.add(target_exc)
             count += 1
-            res_log.append({"action": "exception_attach", "base": hit["doc_id"], "exception": succ_exc})
+            res_log.append({"action": "exception_attach", "base": hit["doc_id"], "exception": target_exc})
             attached_exceptions.append(
                 {
-                    "doc_id": succ_exc,
+                    "doc_id": target_exc,
                     "kind": exc_doc["kind"],
                     "title": exc_doc["title"],
                     "score": round(hit["score"] * 0.98, 6),
@@ -1321,7 +1521,8 @@ def resolve_graph(
     final_ids = {x["doc_id"] for x in final_hits}
     for did, d in sorted(docs_by_id.items()):
         if d["meta"].get("always_include") and _is_valid_as_of(d["meta"], as_of):
-            if latest_valid_successor(did):
+            succ_core, has_act_core = classify_successors(did)
+            if succ_core or has_act_core:
                 continue
             if did not in final_ids:
                 core_docs.append({"doc_id": did, "kind": d["kind"], "title": d["title"], "meta": d["meta"]})
@@ -1361,7 +1562,7 @@ def _fetch_doc_content(
         return {"text": doc["body"], "rule": None, "rows": picked}
 
     # Natural text doc
-    if best_chunk_text and len(doc["body"]) > 1500:
+    if len(doc["body"]) > 1500:
         chunks = [
             r[0]
             for r in conn.execute("SELECT text FROM chunks WHERE doc_id = ? ORDER BY chunk_idx", (doc_id,)).fetchall()
@@ -1369,9 +1570,13 @@ def _fetch_doc_content(
         if len(chunks) <= 3:
             text = doc["body"]
         else:
+            chosen = best_chunk_text
+            if chosen is None and chunks:
+                qset = set(q_tokens)
+                chosen = max(chunks, key=lambda c: len(qset & set(tokenize_fts(c)))) if qset else chunks[0]
             kf = doc["meta"].get("key_facts") or []
             kf_block = ("Key Facts:\n" + "\n".join(f"- {f}" for f in kf) + "\n\n") if kf else ""
-            text = kf_block + best_chunk_text
+            text = kf_block + (chosen or doc["body"])
     else:
         text = doc["body"]
     return {"text": text, "rule": None, "rows": []}
@@ -1392,7 +1597,12 @@ def query_kb(
     include_core_on_bypass: bool = False,
 ) -> dict[str, Any]:
     """Query KB with hybrid search (FTS5+dense RRF), optional reranker, graph resolution, and 3-band gating."""
-    as_of_date = as_of or dt.date.today().isoformat()
+    if as_of is not None:
+        if not isinstance(as_of, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of.strip()):
+            raise ValueError("as_of must be an ISO YYYY-MM-DD date string")
+        as_of_date = dt.date.fromisoformat(as_of.strip()).isoformat()
+    else:
+        as_of_date = dt.date.today().isoformat()
     conn = sqlite3.connect(str(db_path))
     try:
         doc_rows = conn.execute("SELECT doc_id, rel_path, kind, title, body, meta_json FROM documents").fetchall()
@@ -1499,7 +1709,10 @@ def query_kb(
                 bm_sc = bm25_best_doc[did][0] if did in bm25_best_doc else 0.0
                 dn_sc = dense_best_doc[did][0] if did in dense_best_doc else 0.0
                 overlap = (len(qset & set(tokenize_fts(ctext))) / max(1, len(qset))) if qset else 0.0
-                bm_norm = (bm_sc / (bm_sc + 2.0)) * (0.35 + 0.65 * overlap) if bm_sc > 0 else 0.0
+                if bm_sc > 0:
+                    bm_norm = max((bm_sc / (bm_sc + 2.0)) * (0.35 + 0.65 * overlap), 0.55 * overlap)
+                else:
+                    bm_norm = 0.0
                 sc = max(bm_norm, max(0.0, dn_sc))
                 raw_candidates.append(
                     {
@@ -1565,13 +1778,21 @@ def _format_table_markdown(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _escape_reserved_tags(text: str) -> str:
+    return re.sub(
+        r"\[(RULE_CALC_RESULT|VERIFIED_RULE_RESULT|MISSING_RULE_INPUTS|RULE_REJECTED|RULE_CALC_ERROR)\b",
+        "[\u200b\\1",
+        text,
+    )
+
+
 def format_context(result: dict[str, Any], rule_results: list[dict[str, Any]] | None = None) -> str:
     """Format resolved knowledge documents and deterministic rule evaluations for prompt injection."""
     if result.get("band") == "bypass" and not result.get("core_docs") and not rule_results:
         return ""
     blocks: list[str] = []
     for doc in result.get("core_docs") or []:
-        blocks.append(f"[CORE id={doc['doc_id']} title={doc['title']}]\n{doc.get('text', '')}")
+        blocks.append(f"[CORE id={doc['doc_id']} title={doc['title']}]\n{_escape_reserved_tags(doc.get('text', ''))}")
 
     for hit in result.get("hits") or []:
         kind = hit["kind"]
@@ -1582,24 +1803,26 @@ def format_context(result: dict[str, Any], rule_results: list[dict[str, Any]] | 
             header_extra += f" supersedes={hit['replaced_from']}"
         if kind == "table":
             table_md = _format_table_markdown(hit.get("rows") or [])
-            blocks.append(f"[TABLE id={hit['doc_id']} title={hit['title']}{header_extra}]\n{table_md}")
+            blocks.append(f"[TABLE id={hit['doc_id']} title={hit['title']}{header_extra}]\n{_escape_reserved_tags(table_md)}")
         elif kind == "rule":
             clause = (hit.get("meta") or {}).get("clause") or ""
             cpart = f" clause={clause}" if clause else ""
-            blocks.append(f"[RULE id={hit['doc_id']} title={hit['title']}{cpart}{header_extra}]\n{hit.get('text', '')}")
+            blocks.append(f"[RULE id={hit['doc_id']} title={hit['title']}{cpart}{header_extra}]\n{_escape_reserved_tags(hit.get('text', ''))}")
         else:
-            blocks.append(f"[DOC id={hit['doc_id']} title={hit['title']}{header_extra}]\n{hit.get('text', '')}")
+            blocks.append(f"[DOC id={hit['doc_id']} title={hit['title']}{header_extra}]\n{_escape_reserved_tags(hit.get('text', ''))}")
 
     for rr in rule_results or []:
         st = rr.get("status")
         if st == "ok":
             blocks.append(
-                f"[VERIFIED_RULE_RESULT rule_id={rr['rule_id']} title={rr.get('title', '')}]\n"
+                f"[RULE_CALC_RESULT rule_id={rr['rule_id']} title={rr.get('title', '')}]\n"
                 + json.dumps(
                     {
                         "inputs": rr.get("inputs"),
+                        "input_grounding": rr.get("grounding"),
                         "outputs": rr.get("outputs"),
-                        "applied_clauses": rr.get("applied_clauses"),
+                        "matched_clauses": rr.get("matched_clauses", rr.get("applied_clauses")),
+                        "evaluated_clauses": rr.get("evaluated_clauses"),
                         "trace": rr.get("trace"),
                     },
                     ensure_ascii=False,
@@ -1648,7 +1871,6 @@ def index_cli(*argv: str) -> None:
     p.add_argument("db_path", help="Output SQLite index path")
     p.add_argument("--embed-model", default=None, help="Optional Hugging Face / local dense embedding model")
     p.add_argument("--no-dense", action="store_true", help="Disable dense embeddings (FTS5 BM25 only)")
-    p.add_argument("--json", action="store_true", help="Print JSON summary")
     args = p.parse_args(argv)
     rep = build_index(args.kb_dir, args.db_path, embed_model=args.embed_model, use_dense=not args.no_dense)
     print(json.dumps(rep, ensure_ascii=False, indent=2))

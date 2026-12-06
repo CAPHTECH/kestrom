@@ -4,25 +4,31 @@ Serves a local knowledge pack (`docs/`, `tables/`, `rules/`) in front of any Ope
 local LLM backend (such as `llama-server` for GGUF or `mlx_lm.server`) with zero training:
   - Hybrid FTS5 + dense RRF retrieval, optional cross-encoder reranking, and post-retrieval graph
     resolution (`supersedes`, `exception_of`, `valid_from`/`valid_until`, `always_include`)
-  - 3-band gating (`bypass` forwards requests unmodified; `soft`/`strong` mount resolved context)
-  - 1-shot structured variable extraction + deterministic Fraction rule evaluation
-  - Optional background file watcher (`--watch`) and live `/kb/reindex` endpoint
+  - 3-band gating (`bypass` forwards the parsed request JSON with identical semantics; `soft`/`strong` mount resolved context)
+  - 1-shot structured variable extraction + deterministic Fraction rule evaluation with literal grounding
+  - Optional background file watcher (`--watch`), Host/Content-Type checks, Bearer auth, and opt-in `/kb/*` API
 
 Command (Experimental):
   kestrom serve KB_DIR UPSTREAM_URL [--db DB_PATH] [--host HOST] [--port PORT] [--model NAME]
-                [--embed-model MODEL] [--rerank-model MODEL] [--no-dense] [--watch]
-                [--low F] [--high F] [--top-k N] [--no-calc] [--no-cache-prompt]
+                [--upstream-model NAME] [--embed-model MODEL] [--rerank-model MODEL] [--no-dense]
+                [--watch] [--low F] [--high F] [--top-k N] [--no-calc] [--no-cache-prompt]
+                [--no-chat-template-kwargs] [--enable-kb-api] [--api-key KEY] [--allowed-hosts CSV]
 """
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.server
 import json
+import os
 import re
 import socketserver
+import sys
 import threading
 import time
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -32,6 +38,7 @@ from . import kb
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18000
 DEFAULT_UPSTREAM_TIMEOUT = 300.0
+DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
@@ -121,10 +128,41 @@ def _build_search_query(messages: list[dict[str, Any]]) -> tuple[str, str]:
     return latest, latest
 
 
+def _check_input_grounding(
+    rule: dict[str, Any],
+    extracted: dict[str, Any],
+    eval_res: dict[str, Any],
+    user_text: str,
+) -> dict[str, str]:
+    norm_user = unicodedata.normalize("NFKC", user_text).lower()
+    compact_user = re.sub(r"[\s,、。]+", "", norm_user)
+    inputs_spec = rule.get("inputs") or {}
+    norm_inputs = eval_res.get("inputs") or {}
+    grounding: dict[str, str] = {}
+    for k, val in norm_inputs.items():
+        if extracted.get(k) is None:
+            grounding[k] = "default"
+            continue
+        raw_val = extracted.get(k)
+        spec = inputs_spec.get(k) if isinstance(inputs_spec.get(k), dict) else {}
+        candidates = [str(raw_val), str(val)]
+        for ak, av in (spec.get("aliases") or {}).items():
+            if str(av) == str(val):
+                candidates.append(str(ak))
+        matched = False
+        for c in candidates:
+            cn = re.sub(r"[\s,]+", "", unicodedata.normalize("NFKC", c).lower())
+            if cn and cn in compact_user:
+                matched = True
+                break
+        grounding[k] = "user_literal" if matched else "unverified"
+    return grounding
+
+
 def _inject_context_messages(messages: list[dict[str, Any]], context_block: str, band: str) -> list[dict[str, Any]]:
     instruction = (
-        "以下の社内・業務知識（[CORE] / [DOC] / [TABLE] / [RULE] / [VERIFIED_RULE_RESULT] / [MISSING_RULE_INPUTS]）を根拠として回答してください。\n"
-        "- [VERIFIED_RULE_RESULT] がある場合は、その確定計算値と applied_clauses（適用条項）をそのまま使い、自分で暗算し直して値を変えないでください。\n"
+        "以下の社内・業務知識（[CORE] / [DOC] / [TABLE] / [RULE] / [RULE_CALC_RESULT] / [MISSING_RULE_INPUTS]）を根拠として回答してください。\n"
+        "- [RULE_CALC_RESULT] がある場合は、input_grounding を確認し、すべて user_literal または default であればその確定計算値と matched_clauses（一致条項）・evaluated_clauses（評価条項）をそのまま使って回答してください（unverified の入力が含まれる場合は、その前提条件が正しいかユーザーへ確認を促してください）。\n"
         "- [MISSING_RULE_INPUTS] があり、かつユーザーが具体的な計算・判定を求めている場合は、推測せず不足している項目を丁寧に聞き返してください（ルール自体の説明を求められた場合は [RULE] を説明してください）。\n"
         "- [TABLE] や [DOC] の数値・条件・特例を正確に引用し、存在しない事実を補わないでください。"
     )
@@ -141,6 +179,22 @@ def _inject_context_messages(messages: list[dict[str, Any]], context_block: str,
     return out
 
 
+def _extract_host_name(host_header: str | None) -> str:
+    if not host_header:
+        return ""
+    h = host_header.strip()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end].lower() if end > 0 else h.lower()
+    if ":" in h:
+        return h.rsplit(":", 1)[0].lower()
+    return h.lower()
+
+
+def _encode_doc_ids_header(doc_ids: list[str]) -> str:
+    return ",".join(urllib.parse.quote(str(did), safe="-._~") for did in doc_ids)
+
+
 class GatewayState:
     """Thread-safe shared state for the Knowledge Gateway server."""
 
@@ -151,6 +205,7 @@ class GatewayState:
         *,
         db_path: str | Path | None = None,
         model_name: str = "kestrom-kb",
+        upstream_model: str | None = None,
         embed_model: str | None = None,
         rerank_model: str | None = None,
         use_dense: bool = True,
@@ -159,6 +214,11 @@ class GatewayState:
         top_k: int = 5,
         enable_calc: bool = True,
         cache_prompt: bool = True,
+        use_chat_template_kwargs: bool = True,
+        enable_kb_api: bool = False,
+        api_key: str | None = None,
+        allowed_hosts: set[str] | None = None,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         timeout: float = DEFAULT_UPSTREAM_TIMEOUT,
         embedder: kb.Embedder | None = None,
         reranker: kb.Reranker | None = None,
@@ -167,6 +227,7 @@ class GatewayState:
         self.db_path = Path(db_path) if db_path else (self.kb_dir / ".kestrom_kb.sqlite")
         self.upstream_base = _normalize_upstream_base(upstream_url)
         self.model_name = model_name
+        self.upstream_model = upstream_model
         self.embed_model = embed_model
         self.rerank_model = rerank_model
         self.use_dense = use_dense and bool(embed_model)
@@ -175,16 +236,22 @@ class GatewayState:
         self.top_k = top_k
         self.enable_calc = enable_calc
         self.cache_prompt = cache_prompt
+        self.use_chat_template_kwargs = use_chat_template_kwargs
+        self.enable_kb_api = enable_kb_api
+        self.api_key = api_key if api_key is not None else os.environ.get("KESTROM_SERVE_API_KEY")
+        self.allowed_hosts = {h.lower() for h in (allowed_hosts or {"127.0.0.1", "localhost", "::1"})}
+        self.max_body_bytes = max_body_bytes
         self.timeout = timeout
         self.lock = threading.RLock()
+        self.last_watch_error: str | None = None
 
         self.embedder = embedder if embedder is not None else (kb.Embedder(embed_model) if self.use_dense and embed_model else None)
         self.reranker = reranker if reranker is not None else (kb.Reranker(rerank_model) if rerank_model else None)
         self.last_index_report = self.reindex()
-        self._last_snapshot = _snapshot_kb_dir(self.kb_dir)
 
     def reindex(self) -> dict[str, Any]:
         with self.lock:
+            snap_before = _snapshot_kb_dir(self.kb_dir)
             rep = kb.build_index(
                 self.kb_dir,
                 self.db_path,
@@ -193,7 +260,8 @@ class GatewayState:
                 embedder=self.embedder,
             )
             self.last_index_report = rep
-            self._last_snapshot = _snapshot_kb_dir(self.kb_dir)
+            self._last_snapshot = snap_before
+            self.last_watch_error = None
             return rep
 
     def check_watch_and_reindex(self) -> dict[str, Any] | None:
@@ -248,18 +316,15 @@ class GatewayState:
         messages: list[dict[str, Any]],
         hits: list[dict[str, Any]],
         upstream_model: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], str]:
         results: list[dict[str, Any]] = []
         rule_hits = [h for h in hits if h.get("kind") == "rule" and isinstance(h.get("rule"), dict)]
         if not rule_hits:
-            return results
+            return results, "none"
 
-        recent_turns = [
-            f"{m.get('role')}: {_message_text(m.get('content'))}"
-            for m in messages[-4:]
-            if m.get("role") in ("user", "assistant")
-        ]
-        convo_text = "\n".join(recent_turns)
+        user_turns = [_message_text(m.get("content")) for m in messages[-6:] if m.get("role") == "user"]
+        user_only_text = "\n".join(t for t in user_turns if t.strip())
+        calc_status = "none"
 
         for hit in rule_hits[:2]:
             rule = hit["rule"]
@@ -275,14 +340,13 @@ class GatewayState:
                         "choices": spec.get("choices"),
                         "aliases": spec.get("aliases"),
                         "unit": spec.get("unit"),
-                        "default": spec.get("default"),
                     }
             extract_prompt = (
-                "Extract input values for the rule below from the conversation and return ONLY a single JSON object. "
+                "Extract input values for the rule below strictly from the user messages and return ONLY a single JSON object. "
                 "Use null for any input not explicitly provided by the user. Do not invent or assume missing values.\n\n"
                 f"Rule: {rule.get('title', rule.get('id'))}\n"
                 f"Inputs schema:\n{json.dumps(schema_desc, ensure_ascii=False, indent=2)}\n\n"
-                f"Conversation:\n{convo_text}\n\n"
+                f"User messages:\n{user_only_text}\n\n"
                 "JSON:"
             )
             req_payload: dict[str, Any] = {
@@ -290,25 +354,36 @@ class GatewayState:
                 "temperature": 0.0,
                 "max_tokens": 512,
                 "stream": False,
-                "chat_template_kwargs": {"enable_thinking": False},
             }
-            if upstream_model:
-                req_payload["model"] = upstream_model
-            status, _hdrs, raw = self.upstream_post_json("/v1/chat/completions", req_payload)
+            if self.use_chat_template_kwargs:
+                req_payload["chat_template_kwargs"] = {"enable_thinking": False}
+            if self.upstream_model or upstream_model:
+                req_payload["model"] = self.upstream_model or upstream_model
+            try:
+                status, _hdrs, raw = self.upstream_post_json("/v1/chat/completions", req_payload)
+            except (urllib.error.URLError, TimeoutError, OSError):
+                calc_status = "extract_failed"
+                continue
             if status >= 400:
+                calc_status = "extract_failed"
                 continue
             try:
                 resp_obj = json.loads(raw.decode("utf-8"))
                 msg_obj = resp_obj["choices"][0]["message"]
                 content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
             except (KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+                calc_status = "extract_failed"
                 continue
             extracted = _extract_first_json_obj(str(content))
             if extracted is None:
+                calc_status = "extract_failed"
                 continue
             eval_res = kb.eval_rule(rule, extracted)
+            if eval_res.get("status") == "ok":
+                eval_res["grounding"] = _check_input_grounding(rule, extracted, eval_res, user_only_text)
+            calc_status = str(eval_res.get("status") or "error")
             results.append(eval_res)
-        return results
+        return results, calc_status
 
 
 def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -329,17 +404,50 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json_body(self) -> dict[str, Any] | None:
-            length = int(self.headers.get("Content-Length") or "0")
+        def _check_request_security(self, *, require_json: bool = False, check_auth: bool = True) -> bool:
+            host = _extract_host_name(self.headers.get("Host"))
+            if not host or (host not in state.allowed_hosts and "*" not in state.allowed_hosts):
+                self._send_json(403, {"error": f"disallowed Host header: {host!r}"})
+                return False
+            if check_auth and state.api_key:
+                auth = self.headers.get("Authorization") or ""
+                prefix = "Bearer "
+                if not auth.startswith(prefix) or not hmac.compare_digest(auth[len(prefix) :], state.api_key):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return False
+            if require_json:
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    self._send_json(415, {"error": "Content-Type must be application/json"})
+                    return False
+            return True
+
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, int, str]:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                length = 0
+            else:
+                try:
+                    length = int(raw_len.strip())
+                except ValueError:
+                    return None, 400, "invalid Content-Length"
+            if length < 0:
+                return None, 400, "negative Content-Length"
+            if length > state.max_body_bytes:
+                return None, 413, f"request body exceeds {state.max_body_bytes} bytes"
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 obj = json.loads(raw.decode("utf-8"))
-                return obj if isinstance(obj, dict) else None
             except (json.JSONDecodeError, UnicodeDecodeError):
-                return None
+                return None, 400, "invalid JSON body"
+            if not isinstance(obj, dict):
+                return None, 400, "JSON body must be an object"
+            return obj, 200, ""
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if not self._check_request_security(require_json=False, check_auth=(path != "/health")):
+                return
             if path == "/health":
                 docs = kb.list_kb_docs(state.db_path)
                 self._send_json(
@@ -347,8 +455,6 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                     {
                         "status": "ok",
                         "model": state.model_name,
-                        "upstream": state.upstream_base,
-                        "kb_dir": str(state.kb_dir),
                         "total_docs": len(docs),
                     },
                 )
@@ -369,13 +475,15 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                 )
                 return
             if path == "/kb/status":
+                if not state.enable_kb_api:
+                    self._send_json(404, {"error": f"unknown endpoint {path}"})
+                    return
                 docs = kb.list_kb_docs(state.db_path)
                 self._send_json(
                     200,
                     {
-                        "kb_dir": str(state.kb_dir),
-                        "db_path": str(state.db_path),
                         "last_index_report": state.last_index_report,
+                        "last_watch_error": state.last_watch_error,
                         "documents": docs,
                     },
                 )
@@ -384,20 +492,39 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            body = self._read_json_body()
+            if not self._check_request_security(require_json=True, check_auth=True):
+                return
+            body, code, err = self._read_json_body()
             if body is None:
-                self._send_json(400, {"error": "invalid JSON object body"})
+                self._send_json(code, {"error": err})
                 return
 
             if path == "/kb/reindex":
-                rep = state.reindex()
+                if not state.enable_kb_api:
+                    self._send_json(404, {"error": f"unknown endpoint {path}"})
+                    return
+                try:
+                    rep = state.reindex()
+                except Exception as e:
+                    self._send_json(500, {"error": f"reindex failed: {e}"})
+                    return
                 self._send_json(200, rep)
                 return
 
             if path == "/kb/query":
-                question = str(body.get("question") or "")
+                if not state.enable_kb_api:
+                    self._send_json(404, {"error": f"unknown endpoint {path}"})
+                    return
+                question = body.get("question")
+                if not isinstance(question, str):
+                    self._send_json(400, {"error": "question must be a string"})
+                    return
                 as_of = body.get("as_of")
-                res = state.query(question, as_of=as_of)
+                try:
+                    res = state.query(question, as_of=as_of)
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
                 self._send_json(200, res)
                 return
 
@@ -409,32 +536,32 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
 
         def _handle_chat_completions(self, payload: dict[str, Any]) -> None:
             messages = payload.get("messages")
-            if not isinstance(messages, list):
-                self._send_json(400, {"error": "messages must be a list"})
+            if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+                self._send_json(400, {"error": "messages must be a non-empty list of objects"})
                 return
 
             _latest, search_query = _build_search_query(messages)
-            kb_res = state.query(search_query) if search_query else {
-                "band": "bypass",
-                "top_score": 0.0,
-                "hits": [],
-                "core_docs": [],
-                "resolution_log": [],
-            }
+            kb_res = (
+                state.query(search_query)
+                if search_query
+                else {
+                    "band": "bypass",
+                    "top_score": 0.0,
+                    "hits": [],
+                    "core_docs": [],
+                    "resolution_log": [],
+                }
+            )
             band = kb_res["band"]
             doc_ids = [h["doc_id"] for h in kb_res.get("hits") or []]
-            kb_headers = {
-                "x-kestrom-kb-band": band,
-                "x-kestrom-kb-docs": ",".join(doc_ids),
-                "x-kestrom-kb-score": f"{kb_res.get('top_score', 0.0):.4f}",
-            }
+            calc_status = "none"
 
             if band == "bypass":
                 forward_payload = dict(payload)
             else:
                 rule_results: list[dict[str, Any]] = []
                 if state.enable_calc:
-                    rule_results = state.extract_and_eval_rules(
+                    rule_results, calc_status = state.extract_and_eval_rules(
                         messages,
                         kb_res.get("hits") or [],
                         upstream_model=payload.get("model"),
@@ -446,11 +573,26 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                 if state.cache_prompt and "cache_prompt" not in forward_payload:
                     forward_payload["cache_prompt"] = True
 
+            if state.upstream_model:
+                forward_payload["model"] = state.upstream_model
+
+            kb_headers = {
+                "x-kestrom-kb-band": band,
+                "x-kestrom-kb-docs": _encode_doc_ids_header(doc_ids),
+                "x-kestrom-kb-score": f"{kb_res.get('top_score', 0.0):.4f}",
+                "x-kestrom-kb-calc": calc_status,
+            }
+
             if payload.get("stream"):
                 self._proxy_stream("/v1/chat/completions", forward_payload, kb_headers)
                 return
 
-            status, up_hdrs, raw = state.upstream_post_json("/v1/chat/completions", forward_payload)
+            try:
+                status, up_hdrs, raw = state.upstream_post_json("/v1/chat/completions", forward_payload)
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                self._send_json(502, {"error": f"upstream unavailable: {e}"}, extra_headers=kb_headers)
+                return
+
             ctype = up_hdrs.get("Content-Type") or up_hdrs.get("content-type") or "application/json; charset=utf-8"
             self.send_response(status)
             self.send_header("Content-Type", ctype)
@@ -487,6 +629,8 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                self._send_json(502, {"error": f"upstream unavailable: {e}"}, extra_headers=kb_headers)
 
     return KBHandler
 
@@ -505,6 +649,8 @@ def start_server(
     watch_interval: float = 2.0,
 ) -> tuple[_ThreadingHTTPServer, threading.Thread, threading.Event]:
     """Start the OpenAI-compatible gateway HTTP server in a background thread."""
+    if host not in ("0.0.0.0", "::"):
+        state.allowed_hosts.add(host.lower())
     handler = _make_handler(state)
     httpd = _ThreadingHTTPServer((host, port), handler)
     stop_event = threading.Event()
@@ -514,8 +660,10 @@ def start_server(
             while not stop_event.wait(watch_interval):
                 try:
                     state.check_watch_and_reindex()
-                except Exception:
-                    pass
+                except Exception as e:
+                    err = f"{type(e).__name__}: {e}"
+                    state.last_watch_error = err
+                    print(f"[kestrom serve --watch] reindex error: {err}", file=sys.stderr, flush=True)
 
         threading.Thread(target=_watch_loop, daemon=True, name="kestrom-kb-watch").start()
 
@@ -535,6 +683,7 @@ def serve_cli(*argv: str) -> None:
     p.add_argument("--host", default=DEFAULT_HOST, help=f"Bind host (default: {DEFAULT_HOST})")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
     p.add_argument("--model", default="kestrom-kb", help="Advertised OpenAI model id")
+    p.add_argument("--upstream-model", default=None, help="Model id sent to upstream (default: forward client's model)")
     p.add_argument("--embed-model", default=None, help="Dense embedding model (e.g. BAAI/bge-m3)")
     p.add_argument("--rerank-model", default=None, help="Cross-encoder reranker (e.g. BAAI/bge-reranker-v2-m3)")
     p.add_argument("--no-dense", action="store_true", help="Disable dense embeddings (FTS5 BM25 only)")
@@ -544,13 +693,23 @@ def serve_cli(*argv: str) -> None:
     p.add_argument("--top-k", type=int, default=5, help="Max primary documents per query")
     p.add_argument("--no-calc", action="store_true", help="Disable 1-shot rule variable extraction & deterministic eval")
     p.add_argument("--no-cache-prompt", action="store_true", help="Do not add cache_prompt=true for upstream llama-server")
+    p.add_argument("--no-chat-template-kwargs", action="store_true", help="Do not send chat_template_kwargs on extraction")
+    p.add_argument("--enable-kb-api", action="store_true", help="Enable /kb/status, /kb/query, and /kb/reindex endpoints")
+    p.add_argument("--api-key", default=None, help="Optional Bearer token (or KESTROM_SERVE_API_KEY env var)")
+    p.add_argument("--allowed-hosts", default="", help="Comma-separated additional Host headers to allow")
     args = p.parse_args(argv)
+
+    extra_hosts = {h.strip().lower() for h in args.allowed_hosts.split(",") if h.strip()}
+    allowed = {"127.0.0.1", "localhost", "::1", *extra_hosts}
+    if args.host not in ("0.0.0.0", "::"):
+        allowed.add(args.host.lower())
 
     state = GatewayState(
         args.kb_dir,
         args.upstream_url,
         db_path=args.db,
         model_name=args.model,
+        upstream_model=args.upstream_model,
         embed_model=args.embed_model,
         rerank_model=args.rerank_model,
         use_dense=not args.no_dense,
@@ -559,6 +718,10 @@ def serve_cli(*argv: str) -> None:
         top_k=args.top_k,
         enable_calc=not args.no_calc,
         cache_prompt=not args.no_cache_prompt,
+        use_chat_template_kwargs=not args.no_chat_template_kwargs,
+        enable_kb_api=args.enable_kb_api,
+        api_key=args.api_key,
+        allowed_hosts=allowed,
     )
     httpd, thread, stop_event = start_server(state, host=args.host, port=args.port, watch=args.watch)
     print(
@@ -567,6 +730,7 @@ def serve_cli(*argv: str) -> None:
                 "status": "listening",
                 "url": f"http://{args.host}:{httpd.server_address[1]}/v1",
                 "upstream": state.upstream_base,
+                "enable_kb_api": state.enable_kb_api,
                 "index": state.last_index_report,
             },
             ensure_ascii=False,
