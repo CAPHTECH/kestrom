@@ -14,6 +14,7 @@ the decisions and the literal guard read. Keys:
   plugin             `module.path:Symbol`, a SidecarPlugin that gates, decides, runs and prepares the summary itself (then only
                      numeric_guard and decision below apply; the rest is the plugin's own), or else the built-in stdio adapter:
   command            the process run once per activated prompt, reading one JSON request on stdin, writing one JSON object
+                     (the contract: docs/sidecar-exec.md and docs/schemas/kestrom.sidecar.exec.{request,response}.v1)
   protocol           json_stdio (default) or jsonrpc_stdio (with rpc_method, default analyze); timeout_sec (default 30)
   gate               required: mode always (every prompt activates, no bypass), rules (rubric, a closed-choice request,
                      activate_choice default activate) or probe (probe_file, layer, rubric; optional pre_rubric that bypasses on
@@ -24,7 +25,7 @@ the decisions and the literal guard read. Keys:
   host_state_file    the host's state given to the process (never the prompt's); recorded as state_sha256 and as state_id (its
                      own state_id field, or else the SHA-256), which the process's answer never replaces. An engine error stays
                      in sidecar_result; the text says only that the engine failed
-  post_rubrics       Phase 3 requests on the process's result (input_field: one string field of it)
+  post_rubrics       Phase 3 requests on the process's result (input_field: one string field of it; else its whole JSON)
   numeric_guard      units, ignore_patterns, forbidden_patterns: a model summary is kept only if every number in it rounds from
                      one the process gave, a number with one of `units` only as the sources write it, and every date or time is in
                      the sources; else the process's fallback_text is written (it is not itself checked)

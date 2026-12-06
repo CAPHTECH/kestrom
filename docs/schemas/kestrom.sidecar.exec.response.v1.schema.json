@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "kestrom.sidecar.exec.response.v1.schema.json",
+  "title": "What an external process answers kestrom generate --sidecar",
+  "description": "One JSON object on the last line of stdout, exit code 0 (with protocol jsonrpc_stdio, as the result of a JSON-RPC response; its error is read as status error). Every key is optional and the whole object is recorded as sidecar_result. See docs/sidecar-exec.md.",
+  "type": "object",
+  "properties": {
+    "status": {"description": "error: the engine refused or failed; the text then says only that the engine failed, and no summary is tried"},
+    "error": {"description": "recorded as given, in sidecar_result"},
+    "headline": {"type": "string", "description": "for the summary prompt; default 'Verified sidecar result'"},
+    "facts": {"type": "array", "items": {"type": "string"}, "description": "for the summary prompt and the sources the numeric guard reads; without it, the canonical JSON of answers (or of the whole object) is the one fact"},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "allowed_numbers": {"type": "array", "items": {"type": "number"}, "description": "the numbers a summary may write (rounded to the decimals it writes); without it, every number in answers (or in the whole object)"},
+    "fallback_text": {"type": "string", "description": "written when no summary is kept; without it, the facts joined by newlines. The numeric guard does not stop it"},
+    "summarize": {"type": "boolean", "description": "false: write fallback_text without asking the model; default true"},
+    "state_id": {"description": "recorded only when the config gives no host_state_file"},
+    "sources": {"type": "object", "description": "recorded as the report's sources"},
+    "answers": {"description": "the engine's own result, read only when allowed_numbers or facts is missing"}
+  }
+}
