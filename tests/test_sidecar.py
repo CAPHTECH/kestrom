@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -267,6 +268,25 @@ def test_python_plugin_adapter(tmp_path):
         assert out["text"] == "7.0"
     finally:
         sys.path.remove(str(tmp_path))
+
+
+def test_the_exec_request_is_the_documented_one(tmp_path):
+    schema = json.loads((Path(__file__).parents[1] / "docs/schemas/kestrom.sidecar.exec.request.v1.schema.json").read_text())
+    seen = tmp_path / "seen.json"
+    echo = tmp_path / "echo.py"
+    echo.write_text(f"import sys\nopen({str(seen)!r}, 'w').write(sys.stdin.readline())\nprint('{{}}')\n", encoding="utf-8")
+    host = tmp_path / "host.json"
+    host.write_text('{"series": [1.0]}', encoding="utf-8")
+    cfg = {"gate": {"mode": "always"}, "host_state_file": str(host), "command": [sys.executable, str(echo)],
+           "literal_guard": {"unit_map": {"kW": {"variable": "load", "quantity": "power", "unit": "kW"}}}}
+    sidecar.SidecarRunner.from_config(cfg).run({"id": "a", "text": "load at least 50 kW"})
+    req = json.loads(seen.read_text())
+    assert set(req) == set(schema["required"]) == set(schema["properties"])
+    assert req["schema"] == schema["properties"]["schema"]["const"]
+    assert set(req["questions"]) == set(schema["properties"]["questions"]["required"])
+    cond = schema["$defs"]["conditions"]["items"]
+    assert [set(c) for c in req["conditions"]] == [set(cond["required"])]
+    assert req["host_state"] == {"series": [1.0]} and req["questions"]["input_text"] == "load at least 50 kW"
 
 
 def test_host_state_id_wins_and_engine_errors_stay_out_of_the_text(tmp_path):
