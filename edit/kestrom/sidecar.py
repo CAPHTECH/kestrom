@@ -19,7 +19,8 @@ the decisions and the literal guard read. Keys:
   gate               required: mode always (every prompt activates, no bypass), rules (rubric, a closed-choice request,
                      activate_choice default activate) or probe (probe_file, layer, rubric; optional pre_rubric that bypasses on
                      its abstention ids), read on the model being decoded
-  rubrics            Phase 1 requests, in order (`when`: {rubric_id: choice} to run one only after those choices); an abstention stops
+  rubrics            Phase 1 requests, in order (`when`: {rubric_id: choice} to run one only after those choices); an abstention stops;
+                     `forward`: false keeps a choice out of the decisions sent to the process (it still stops and is recorded)
   literal_guard      unit_map {unit: {variable, quantity, unit}}, op_map, qualitative_patterns, var_hint_patterns: a number with one
                      of these units must read as one condition (`NUMBER UNIT OP` or `OP NUMBER UNIT`), else clarification_required
   host_state_file    the host's state given to the process (never the prompt's); recorded as state_sha256 and as state_id (its
@@ -52,7 +53,7 @@ DEFAULT_OP_MAP: tuple[tuple[str, str], ...] = (
     (r"<=|以下|以内|at\s+most", "le"),
     (r">=|以上|at\s+least", "ge"),
     (r"<|未満|より小さい|より低い|less\s+than|below", "lt"),
-    (r">|超え|を超える|より大きい|より高い|greater\s+than|above", "gt"),
+    (r">|を?超え(?:る)?|より大きい|より高い|greater\s+than|above", "gt"),
 )
 
 _NUM = r"(?<![A-Za-z0-9_.,])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d,])"  # a whole number: `1,500` is 1500, never 500
@@ -351,6 +352,7 @@ class SubprocessSidecarAdapter(SidecarPlugin):
                 probe_path, layer=self.gate_cfg.get("layer"), hidden_fn=hidden_fn, model=model, tok=tok
             )
         self.rubrics = list(config.get("rubrics") or [])
+        self.unforwarded = {str(r["rubric_id"]) for r in self.rubrics if r.get("forward") is False}
         self.post_rubrics = list(config.get("post_rubrics") or [])
         self.literal_cfg = dict(config.get("literal_guard") or {})
         self.numeric_cfg = dict(config.get("numeric_guard") or {})
@@ -464,10 +466,11 @@ class SubprocessSidecarAdapter(SidecarPlugin):
                 }
             conditions = lit["conditions"]
 
-        questions = {"decisions": resolved, "conditions": conditions, "input_text": text}
+        sent = {k: v for k, v in resolved.items() if k not in self.unforwarded}
+        questions = {"decisions": sent, "conditions": conditions, "input_text": text}
         return {
             "status": "ok",
-            "decisions": resolved,
+            "decisions": sent,
             "decision_traces": traces,
             "conditions": conditions,
             "questions": questions,

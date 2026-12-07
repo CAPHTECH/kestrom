@@ -58,6 +58,10 @@ def test_extract_literal_conditions_and_guards():
         res = sidecar.extract_literal_conditions(text, unit_map=unit_map)
         assert (res["status"], res["reason_code"]) == ("clarification_required", "unparsed_literal"), text
     assert sidecar.extract_literal_conditions("x10kW以上", unit_map=unit_map)["conditions"] == []  # part of a name: no number
+    # The particle を may stand between the unit and 超え, in any form of the verb
+    for text in ("熱負荷が20 kWを超えていた時間帯", "20 kWを超えた", "20 kWを超える", "20 kW超え"):
+        res = sidecar.extract_literal_conditions(text, unit_map=unit_map)
+        assert [(c["op"], c["value"], c["unit"]) for c in res["conditions"]] == [("gt", 20.0, "kW")], text
 
 
 def test_verify_numeric_fidelity_allows_authorized_and_catches_hallucinations():
@@ -293,7 +297,7 @@ def test_the_skill_is_read_only_after_the_gate(tmp_path):
     echo = tmp_path / "echo.py"
     echo.write_text("print('{\"facts\": [\"x\"]}')\n", encoding="utf-8")
     skill = tmp_path / "skill.md"
-    skill.write_bytes("Read the asset first.\n".encode("utf-8"))
+    skill.write_bytes(b"Read the asset first.\n")
     seen = []
 
     def logits(sys_msg, user_msg, letters):
@@ -312,6 +316,30 @@ def test_the_skill_is_read_only_after_the_gate(tmp_path):
     assert res["activated"] and res["sidecar"]["skill_sha256"] == hashlib.sha256(skill.read_bytes()).hexdigest()
     assert [m.startswith("Read the asset first.") for m in seen] == [False, True]  # the gate's readout, then Phase 1
     assert runner.skill_text == "Read the asset first.\n"
+
+
+def test_an_unforwarded_rubric_stops_but_is_not_sent(tmp_path):
+    seen = tmp_path / "seen.json"
+    echo = tmp_path / "echo.py"
+    echo.write_text(f"import sys\nopen({str(seen)!r}, 'w').write(sys.stdin.readline())\nprint('{{}}')\n", encoding="utf-8")
+    host = tmp_path / "host.json"
+    host.write_text('{"series": [1.0]}', encoding="utf-8")
+
+    def rubric(rid, *opts, **kw):
+        return {"rubric_id": rid, "rubric": rid, "abstention_ids": ["clarify"], **kw,
+                "options": [{"id": i, "desc": i, "patterns": [p]} for i, p in opts]}
+
+    cfg = {"gate": {"mode": "always"}, "host_state_file": str(host), "command": [sys.executable, str(echo)],
+           "rubrics": [rubric("intent", ("load", "load"), ("clarify", "weather")),
+                       rubric("spec", ("explicit", r"\d"), ("clarify", "cold"), forward=False, when={"intent": "load"})]}
+    runner = sidecar.SidecarRunner.from_config(cfg)
+    stopped = runner.run({"id": "a", "text": "load when cold"})["sidecar"]
+    assert (stopped["status"], seen.exists()) == ("clarification_required", False)
+    assert stopped["decision_traces"]["pre"]["spec"]["choice"] == "clarify"
+    sent = runner.run({"id": "b", "text": "load at 50"})["sidecar"]
+    req = json.loads(seen.read_text())
+    assert req["decisions"] == req["questions"]["decisions"] == {"intent": "load"}
+    assert sent["decision_traces"]["pre"]["spec"]["choice"] == "explicit"
 
 
 def test_host_state_id_wins_and_engine_errors_stay_out_of_the_text(tmp_path):
