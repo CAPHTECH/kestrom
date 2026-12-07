@@ -119,15 +119,18 @@ def _message_text(content: Any) -> str:
     return str(content or "")
 
 
+_TOPIC_SWITCH_RE = re.compile(r"(?:ところで|話は変わ|話が変わ|別件|別の質問|ちなみに)")
+
+
 def _build_search_query(messages: list[dict[str, Any]]) -> tuple[str, str]:
     user_msgs = [_message_text(m.get("content")).strip() for m in messages if m.get("role") == "user"]
     user_msgs = [u for u in user_msgs if u]
     if not user_msgs:
         return "", ""
     latest = user_msgs[-1]
-    if len(user_msgs) >= 2 and len(latest) < 80:
+    if len(user_msgs) >= 2 and len(latest) < 80 and not _TOPIC_SWITCH_RE.search(latest):
         prev = user_msgs[-2][-180:]
-        return latest, f"{prev}\n{latest}"
+        return latest, f"{prev} {latest}"
     return latest, latest
 
 
@@ -182,36 +185,45 @@ def _check_input_grounding(
         spec = inputs_spec.get(k) if isinstance(inputs_spec.get(k), dict) else {}
         typ = str(spec.get("type") or "").lower()
         is_num = typ in ("int", "number") or (isinstance(val, (int, float)) and not isinstance(val, bool))
+        matched = False
         if is_num:
             try:
                 target_num = kb._parse_fraction_str(str(val), k)
+                unit = str(spec.get("unit") or "").strip()
+                allowed_nums = (user_nums | user_date_nums) if unit in ("年", "年度", "年間", "月", "日") else user_nums
+                matched = target_num in allowed_nums
             except kb.RuleError:
-                grounding[k] = "unverified"
-                continue
-            unit = str(spec.get("unit") or "").strip()
-            allowed_nums = (user_nums | user_date_nums) if unit in ("年", "年度", "年間", "月", "日") else user_nums
-            grounding[k] = "user_literal" if target_num in allowed_nums else "unverified"
+                matched = False
+        else:
+            candidates = [str(raw_val), str(val)]
+            for ak, av in (spec.get("aliases") or {}).items():
+                if str(av) == str(val):
+                    candidates.append(str(ak))
+            for c in candidates:
+                cn = unicodedata.normalize("NFKC", c).lower().strip()
+                if not cn:
+                    continue
+                if re.fullmatch(r"[a-z0-9_.\-]+", cn):
+                    if re.search(rf"(?<![a-z0-9_]){re.escape(cn)}(?![a-z0-9_])", norm_user):
+                        matched = True
+                        break
+                else:
+                    cn_compact = re.sub(r"[\s,]+", "", cn)
+                    if cn_compact and cn_compact in compact_user:
+                        matched = True
+                        break
+        if matched:
+            grounding[k] = "user_literal"
             continue
-
-        candidates = [str(raw_val), str(val)]
-        for ak, av in (spec.get("aliases") or {}).items():
-            if str(av) == str(val):
-                candidates.append(str(ak))
-        matched = False
-        for c in candidates:
-            cn = unicodedata.normalize("NFKC", c).lower().strip()
-            if not cn:
-                continue
-            if re.fullmatch(r"[a-z0-9_.\-]+", cn):
-                if re.search(rf"(?<![a-z0-9_]){re.escape(cn)}(?![a-z0-9_])", norm_user):
-                    matched = True
-                    break
-            else:
-                cn_compact = re.sub(r"[\s,]+", "", cn)
-                if cn_compact and cn_compact in compact_user:
-                    matched = True
-                    break
-        grounding[k] = "user_literal" if matched else "unverified"
+        if "default" in spec:
+            try:
+                def_norm = kb._json_num(kb._coerce_input(k, spec["default"], spec))
+                if isinstance(def_norm, bool) == isinstance(val, bool) and def_norm == val:
+                    grounding[k] = "default"
+                    continue
+            except (kb.RuleError, TypeError, ValueError, OverflowError, ArithmeticError):
+                pass
+        grounding[k] = "unverified"
     return grounding
 
 
@@ -249,6 +261,32 @@ def _extract_host_name(host_header: str | None) -> str:
 
 def _encode_doc_ids_header(doc_ids: list[str]) -> str:
     return ",".join(urllib.parse.quote(str(did), safe="-._~") for did in doc_ids)
+
+
+_CALC_STATUS_PRIORITY = {
+    "ok": 5,
+    "missing_inputs": 4,
+    "rejected": 3,
+    "error": 2,
+    "extract_failed": 1,
+    "none": 0,
+}
+
+
+def _public_input_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        "type": spec.get("type", "any"),
+        "description": spec.get("description", ""),
+        "choices": spec.get("choices"),
+        "aliases": spec.get("aliases"),
+        "unit": spec.get("unit"),
+    }
+    item = spec.get("item") or spec.get("fields")
+    if isinstance(item, dict) and str(spec.get("type") or "").lower() == "list":
+        out["item"] = {
+            fk: _public_input_spec(fv) for fk, fv in item.items() if isinstance(fv, dict)
+        }
+    return out
 
 
 class GatewayState:
@@ -382,21 +420,21 @@ class GatewayState:
         user_only_text = "\n".join(t for t in user_turns if t.strip())
         calc_status = "none"
 
+        def _update_status(cand: str) -> None:
+            nonlocal calc_status
+            if _CALC_STATUS_PRIORITY.get(cand, 0) > _CALC_STATUS_PRIORITY.get(calc_status, 0):
+                calc_status = cand
+
         for hit in rule_hits[:2]:
             rule = hit["rule"]
             inputs_spec = rule.get("inputs") or {}
             if not inputs_spec:
                 continue
-            schema_desc = {}
-            for k, spec in inputs_spec.items():
-                if isinstance(spec, dict):
-                    schema_desc[k] = {
-                        "type": spec.get("type", "any"),
-                        "description": spec.get("description", ""),
-                        "choices": spec.get("choices"),
-                        "aliases": spec.get("aliases"),
-                        "unit": spec.get("unit"),
-                    }
+            schema_desc = {
+                k: _public_input_spec(spec)
+                for k, spec in inputs_spec.items()
+                if isinstance(spec, dict)
+            }
             extract_prompt = (
                 "Extract input values for the rule below strictly from the user messages and return ONLY a single JSON object. "
                 "Use null for any input not explicitly provided by the user. Do not invent or assume missing values.\n\n"
@@ -418,27 +456,30 @@ class GatewayState:
             try:
                 status, _hdrs, raw = self.upstream_post_json("/v1/chat/completions", req_payload)
             except (urllib.error.URLError, TimeoutError, OSError):
-                calc_status = "extract_failed"
+                _update_status("extract_failed")
                 continue
             if status >= 400:
-                calc_status = "extract_failed"
+                _update_status("extract_failed")
                 continue
             try:
                 resp_obj = json.loads(raw.decode("utf-8"))
                 msg_obj = resp_obj["choices"][0]["message"]
                 content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
             except (KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
-                calc_status = "extract_failed"
+                _update_status("extract_failed")
                 continue
             extracted = _extract_first_json_obj(str(content))
             if extracted is None:
-                calc_status = "extract_failed"
+                _update_status("extract_failed")
                 continue
             eval_res = kb.eval_rule(rule, extracted)
             if eval_res.get("status") == "ok":
                 eval_res["grounding"] = _check_input_grounding(rule, extracted, eval_res, user_only_text)
-            calc_status = str(eval_res.get("status") or "error")
+            st = str(eval_res.get("status") or "error")
+            _update_status(st)
             results.append(eval_res)
+            if st == "ok":
+                break
         return results, calc_status
 
 

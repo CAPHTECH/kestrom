@@ -742,7 +742,8 @@ def build_index(
     try:
         _init_db(conn)
         prev_embed = conn.execute("SELECT value FROM meta WHERE key = 'embed_model'").fetchone()
-        active_embed = embed_model if (use_dense and embed_model) else None
+        inferred_embed = embed_model or (getattr(embedder, "model_name", None) if embedder is not None else None)
+        active_embed = inferred_embed if (use_dense and inferred_embed) else None
         force_reembed = bool(active_embed and (prev_embed is None or prev_embed[0] != active_embed))
         if not use_dense:
             active_embed = None
@@ -1234,7 +1235,13 @@ class _RuleRunner:
             item_spec = (list_meta.get("item") or list_meta.get("fields") or {}) if isinstance(list_meta, dict) else {}
             for idx, item in enumerate(self.get(list_name)):
                 coerced_item: dict[str, Any] = {}
+                if isinstance(item_spec, dict):
+                    for fk, fspec in item_spec.items():
+                        if (fk not in item or item.get(fk) is None) and isinstance(fspec, dict) and "default" in fspec:
+                            coerced_item[fk] = _coerce_input(fk, fspec["default"], fspec)
                 for ik, iv in item.items():
+                    if iv is None and ik in coerced_item:
+                        continue
                     ik_spec = item_spec.get(ik) or inputs_spec.get(ik)
                     if isinstance(ik_spec, dict):
                         coerced_item[ik] = _coerce_input(ik, iv, ik_spec)
@@ -1621,6 +1628,7 @@ def query_kb(
     as_of: str | None = None,
     embed_model: str | None = None,
     rerank_model: str | None = None,
+    use_dense: bool = True,
     low_threshold: float = DEFAULT_LOW_THRESHOLD,
     high_threshold: float = DEFAULT_HIGH_THRESHOLD,
     embedder: Embedder | None = None,
@@ -1661,7 +1669,11 @@ def query_kb(
                 exceptions_for.setdefault(dst, []).append(src)
 
         meta_embed = conn.execute("SELECT value FROM meta WHERE key = 'embed_model'").fetchone()
-        active_embed = embed_model or (meta_embed[0] if meta_embed else None)
+        active_embed = (
+            (embed_model or (getattr(embedder, "model_name", None) if embedder is not None else None) or (meta_embed[0] if meta_embed else None))
+            if use_dense
+            else None
+        )
 
         # 1. FTS5 BM25
         fts_expr, q_tokens = _fts_query_expr(question)
