@@ -906,6 +906,144 @@ def test_sse_midstream_error_does_not_inject_second_http_response(tmp_path: Path
         gw.server_close()
 
 
+def test_list_item_defaults_and_use_dense_flag(tmp_path: Path) -> None:
+    import numpy as np
+
+    # 1. eval_each fills omitted list-item defaults
+    rule = {
+        "id": "list_item_def",
+        "inputs": {
+            "dependents": {
+                "type": "list",
+                "item": {
+                    "age": {"type": "int"},
+                    "cohabiting": {"type": "bool", "default": True},
+                },
+            }
+        },
+        "defs": {"dep_bonus": {"expr": "580000 if (age >= 70 and cohabiting) else 480000"}},
+        "outputs": {"total_bonus": {"expr": "sum(dependents, dep_bonus)"}},
+    }
+    res = kb.eval_rule(rule, {"dependents": [{"age": 75}, {"age": 75, "cohabiting": False}]})
+    assert res["status"] == "ok"
+    assert res["outputs"]["total_bonus"] == 1060000
+
+    # 2. build_index infers embed_model from embedder & query_kb(..., use_dense=False) skips dense encoding
+    class _FakeEmbedder:
+        def __init__(self) -> None:
+            self.model_name = "fake-embed"
+            self.calls = 0
+
+        def encode(self, texts: list[str]) -> np.ndarray:
+            self.calls += 1
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    kb_dir = tmp_path / "kb_emb"
+    kb_dir.mkdir()
+    (kb_dir / "doc.md").write_text("---\nid: d1\ntitle: D1\n---\n東京 交通費 規定\n", encoding="utf-8")
+    db_path = tmp_path / "emb.sqlite"
+    emb = _FakeEmbedder()
+    rep = kb.build_index(kb_dir, db_path, use_dense=True, embedder=emb)
+    assert rep["embed_model"] == "fake-embed"
+    assert emb.calls == 1
+
+    emb.calls = 0
+    r_bm25 = kb.query_kb(db_path, "交通費", use_dense=False, embedder=emb)
+    assert r_bm25["hits"] and r_bm25["hits"][0]["doc_id"] == "d1"
+    assert emb.calls == 0
+
+    r_dense = kb.query_kb(db_path, "交通費", use_dense=True, embedder=emb)
+    assert emb.calls == 1
+    assert r_dense["hits"][0]["doc_id"] == "d1"
+
+
+def test_extract_rules_priority_list_schema_grounding_and_topic_switch(tmp_path: Path) -> None:
+    # 1. _build_search_query skips prior turn on explicit topic-switch marker
+    _, q_follow = serve._build_search_query(
+        [
+            {"role": "user", "content": "リモートワークの上限は？"},
+            {"role": "assistant", "content": "週4日です。"},
+            {"role": "user", "content": "育児中はどうなりますか？"},
+        ]
+    )
+    assert "リモートワーク" in q_follow and "育児中" in q_follow
+
+    _, q_switch = serve._build_search_query(
+        [
+            {"role": "user", "content": "リモートワークの上限は？"},
+            {"role": "assistant", "content": "週4日です。"},
+            {"role": "user", "content": "ありがとう。ところでPythonでフィボナッチ関数を書いて。"},
+        ]
+    )
+    assert q_switch == "ありがとう。ところでPythonでフィボナッチ関数を書いて。"
+
+    # 2. _check_input_grounding treats explicit LLM default values (False/0/[]) as "default"
+    g_rule = {
+        "inputs": {
+            "has_spouse": {"type": "bool", "default": False},
+            "spouse_income": {"type": "int", "default": 0},
+            "dependents": {"type": "list", "default": []},
+            "salary": {"type": "int"},
+        }
+    }
+    g = serve._check_input_grounding(
+        g_rule,
+        {"has_spouse": False, "spouse_income": 0, "dependents": [], "salary": 7000000},
+        {"inputs": {"has_spouse": False, "spouse_income": 0, "dependents": [], "salary": 7000000}},
+        "給与収入7,000,000円の所得税は？",
+    )
+    assert g == {"has_spouse": "default", "spouse_income": "default", "dependents": "default", "salary": "user_literal"}
+
+    # 3. extract_and_eval_rules includes list item schema (no defaults), stops early on first ok, prioritizes status
+    kb_dir = tmp_path / "kb_rules"
+    _write_sample_kb(kb_dir)
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False)
+    calls = []
+
+    def _fake_upstream(_path: str, payload: dict):
+        calls.append(payload)
+        if len(calls) == 1:
+            return 200, {}, json.dumps({"choices": [{"message": {"content": '{"items": [{"age": 72}]}'}}]}).encode("utf-8")
+        return 200, {}, json.dumps({"choices": [{"message": {"content": '{"x": 1}'}}]}).encode("utf-8")
+
+    state.upstream_post_json = _fake_upstream  # type: ignore[method-assign]
+    hits = [
+        {
+            "doc_id": "r1",
+            "kind": "rule",
+            "rule": {
+                "id": "r1",
+                "title": "R1",
+                "inputs": {
+                    "items": {
+                        "type": "list",
+                        "item": {"age": {"type": "int"}, "flag": {"type": "bool", "default": True}},
+                    }
+                },
+                "defs": {"d": {"expr": "10 if flag else 0"}},
+                "outputs": {"out": {"expr": "sum(items, d)"}},
+            },
+        },
+        {
+            "doc_id": "r2",
+            "kind": "rule",
+            "rule": {
+                "id": "r2",
+                "title": "R2",
+                "inputs": {"x": {"type": "int"}},
+                "defs": {},
+                "outputs": {"y": {"expr": "reject('not matching')"}},
+            },
+        },
+    ]
+    res, st = state.extract_and_eval_rules([{"role": "user", "content": "72歳の家族あり"}], hits)
+    assert st == "ok"
+    assert len(calls) == 1  # stopped early after r1 returned ok!
+    assert '"age"' in calls[0]["messages"][0]["content"]
+    assert '"default"' not in calls[0]["messages"][0]["content"]
+    assert res[0]["outputs"]["out"] == 10
+
+
 def test_verify_license_boundary_clean() -> None:
     verify_dir = Path(__file__).resolve().parents[1] / "verify"
     for p in verify_dir.rglob("*.py"):
