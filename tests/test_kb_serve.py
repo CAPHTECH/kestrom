@@ -1170,7 +1170,7 @@ def test_train_gate_npz_2stage_bypass_and_validation(tmp_path: Path) -> None:
     assert rer_imb.calls == 0
 
 
-def test_serve_gate_header_and_sibling_rule_reuse(tmp_path: Path) -> None:
+def test_serve_gate_header_and_validation(tmp_path: Path) -> None:
     import numpy as np
 
     class _DummyEmb:
@@ -1240,19 +1240,11 @@ def test_serve_gate_header_and_sibling_rule_reuse(tmp_path: Path) -> None:
 
     state.upstream_post_json = _fake_upstream  # type: ignore[method-assign]
 
-    # 1. Sibling rule reuse: 1 upstream extraction call evaluates rule_a + rule_b (subset inputs), skipping rule_c (extra key)
-    hits = [
-        {"doc_id": "rule_a", "kind": "rule", "score": 0.95, "rule": rule_a},
-        {"doc_id": "rule_c", "kind": "rule", "score": 0.50, "rule": rule_c},
-        {"doc_id": "rule_b", "kind": "rule", "score": 0.80, "rule": rule_b},
-    ]
-    res_list, st = state.extract_and_eval_rules([{"role": "user", "content": "x=100で計算して"}], hits)
-    assert st == "ok"
-    assert len(upstream_calls) == 1
-    assert [r["rule_id"] for r in res_list] == ["rule_a", "rule_b"]
-    assert res_list[0]["outputs"]["out_a"] == 100
-    assert res_list[1]["outputs"]["out_b"] == 200
-    assert res_list[1]["grounding"]["x"] == "user_literal"
+    # 1. GatewayState validation failures for --gate with --no-dense or mismatched --embed-model
+    with pytest.raises(ValueError):
+        serve.GatewayState(kb_dir, "http://127.0.0.1:1", db_path=db_path, use_dense=False, gate_path=gate_npz)
+    with pytest.raises(ValueError):
+        serve.GatewayState(kb_dir, "http://127.0.0.1:1", db_path=db_path, embed_model="other-emb", gate_path=gate_npz, embedder=emb)
 
     # 2. HTTP endpoint emits x-kestrom-kb-gate on bypass
     httpd, _thr, stop_ev = serve.start_server(state, port=0)

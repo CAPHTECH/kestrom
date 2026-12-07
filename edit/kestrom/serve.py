@@ -438,11 +438,7 @@ class GatewayState:
             if _CALC_STATUS_PRIORITY.get(cand, 0) > _CALC_STATUS_PRIORITY.get(calc_status, 0):
                 calc_status = cand
 
-        evaluated_doc_ids: set[str] = set()
-        ok_extractions: list[tuple[dict[str, Any], set[str]]] = []
-
-        for idx, hit in enumerate(rule_hits[:2]):
-            evaluated_doc_ids.add(str(hit.get("doc_id") or ""))
+        for hit in rule_hits[:2]:
             rule = hit["rule"]
             inputs_spec = rule.get("inputs") or {}
             if not inputs_spec:
@@ -496,38 +492,7 @@ class GatewayState:
             _update_status(st)
             results.append(eval_res)
             if st == "ok":
-                covered_keys = set(inputs_spec.keys())
-                ok_extractions.append((extracted, covered_keys))
-                should_try_second = (
-                    idx == 0
-                    and len(rule_hits) >= 2
-                    and float(rule_hits[1].get("score") or 0.0) >= 0.5
-                    and (float(hit.get("score") or 0.0) - float(rule_hits[1].get("score") or 0.0)) <= 0.15
-                    and not set((rule_hits[1]["rule"].get("inputs") or {}).keys()).issubset(covered_keys)
-                )
-                if not should_try_second:
-                    break
-
-        if ok_extractions:
-            for other in rule_hits:
-                oid = str(other.get("doc_id") or "")
-                if oid in evaluated_doc_ids:
-                    continue
-                other_rule = other["rule"]
-                other_inputs = other_rule.get("inputs") or {}
-                if not other_inputs:
-                    continue
-                req_keys = set(other_inputs.keys())
-                for ext, covered in ok_extractions:
-                    if req_keys.issubset(covered):
-                        ev = kb.eval_rule(other_rule, ext)
-                        if ev.get("status") == "ok":
-                            ev["grounding"] = _check_input_grounding(other_rule, ext, ev, user_only_text)
-                            _update_status("ok")
-                            results.append(ev)
-                        evaluated_doc_ids.add(oid)
-                        break
-
+                break
         return results, calc_status
 
 
