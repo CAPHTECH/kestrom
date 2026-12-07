@@ -45,8 +45,8 @@ Supported commands (enterprise / audit / runtime):
 Experimental commands (research / reproduction):
   decision {inspect, run} ...                           closed-choice Decision Readout & multi-backend routing (rules, probe,
                                                         readout_1tok, two_stage_readout, encoder_student)
-  kb {index, query, eval-rule} ...                      zero-training knowledge pack indexing (docs/tables/rules), graph resolution,
-                                                        and exact Fraction rule evaluation
+  kb {index, query, eval-rule, train-gate} ... zero-training knowledge pack indexing (docs/tables/rules), graph resolution,
+                                                        exact Fraction rule evaluation, and fast linear abstention gate training
   serve KB_DIR UPSTREAM_URL ...                         OpenAI-compatible Knowledge Gateway server in front of llama-server / mlx_lm.server
   generate --sidecar CONFIG.json                        an external engine run for the prompts a gate activates (its config
                                                         is run as code)
@@ -90,7 +90,7 @@ COMMANDS = {"generate": ("generate", "main"), "kv": ("kv", {"compile": "compile"
                                     "mirror": "mirror:mirror", "disarm": "mirror:disarm"}),
             "rdepth": ("rdepth", {"fit": "fit", "inspect": "inspect"}),
             "decision": ("decision", {"inspect": "inspect_cli", "run": "run_cli"}),
-            "kb": ("kb", {"index": "index_cli", "query": "query_cli", "eval-rule": "eval_rule_cli"}),
+            "kb": ("kb", {"index": "index_cli", "query": "query_cli", "eval-rule": "eval_rule_cli", "train-gate": "train_gate_cli"}),
             "serve": ("serve", "serve_cli"),
             "audit": ("audit", "audit")}
 

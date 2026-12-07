@@ -13,13 +13,14 @@ Files and folders starting with `.` or `_` are ignored. All updates are indexed 
 ## Retrieval & Resolution Pipeline
 
 1. **Hybrid retrieval**: SQLite FTS5 BM25 (word + CJK character 2-grams) + optional dense cosine similarity (`--embed-model`, e.g., `BAAI/bge-m3`), fused with Reciprocal Rank Fusion (`k=60`).
-2. **Cross-encoder reranking** (optional `--rerank-model`, e.g., `BAAI/bge-reranker-v2-m3`): scores the top 30 RRF candidates via `sigmoid(logit)`. Reranking (`--rerank-model`) is recommended for out-of-scope `bypass` separation (with BM25-only defaults, lexical overlap can still route unrelated prompts into `soft`).
-3. **Post-retrieval graph resolution**:
+2. **Optional 2-stage abstention gate** (`--gate GATE.npz`, `--gate-threshold F`): fits a tiny linear classifier (`kestrom kb train-gate DB_PATH TRAIN.json GATE.npz`) over query dense embeddings and 6 scalar retrieval signals (pickle-free `.npz`). Queries below threshold short-circuit to `bypass` before running the cross-encoder reranker, emitting `x-kestrom-kb-gate`.
+3. **Cross-encoder reranking** (optional `--rerank-model`, e.g., `BAAI/bge-reranker-v2-m3`): scores the top 30 RRF candidates via `sigmoid(logit)`. Reranking (`--rerank-model`) is recommended for out-of-scope `bypass` separation (with BM25-only defaults, lexical overlap can still route unrelated prompts into `soft`).
+4. **Post-retrieval graph resolution**:
    - `supersedes`: traverses the `supersedes` graph past expired intermediate documents to find valid successors, purging superseded older documents. Ambiguous valid branches pick the latest `(valid_from, doc_id)` and log `supersedes_branch_ambiguity`; if every successor is expired, the superseded document is excluded and `superseded_all_expired` is logged.
    - `valid_from` / `valid_until`: excludes inactive or expired documents against `--as-of` (default: today).
    - `exception_of`: automatically attaches valid exception documents linked to surviving base documents.
    - `always_include`: attaches core documents on non-bypass queries.
-4. **3-band gate**:
+5. **3-band gate**:
    - `bypass` (`top_score < --low`, default `0.15`): after HTTP/JSON request validation, forwards the parsed-equivalent JSON request body to the upstream LLM without prompt modification (only `model` is rewritten if `--upstream-model` is set; `x-kestrom-kb-band: bypass`).
    - `soft` / `strong`: mounts formatted `[CORE]`, `[DOC]`, `[TABLE]`, `[RULE]`, and deterministic `[RULE_CALC_RESULT]` / `[MISSING_RULE_INPUTS]` / `[RULE_CALC_ERROR]` blocks into the system prompt (escaping those reserved tags inside KB payloads) and sets `cache_prompt: true` (unless `--no-cache-prompt`). Rule evaluation separates `matched_clauses` (rule header + matched table rows/cases, aliased as `applied_clauses`) from `evaluated_clauses` (defs and outputs) and records `input_grounding` (`user_literal`, `default`, `unverified`) when extracted via LLM.
 
@@ -39,7 +40,7 @@ Use `--upstream-model` to rewrite the outgoing `model` field, `--no-chat-templat
 Endpoints:
 - `GET /health`
 - `GET /v1/models`
-- `POST /v1/chat/completions` (`stream: true` and `false`; response headers include `x-kestrom-kb-band`, `x-kestrom-kb-docs` (URL percent-encoded), and `x-kestrom-kb-calc`)
+- `POST /v1/chat/completions` (`stream: true` and `false`; response headers include `x-kestrom-kb-band`, `x-kestrom-kb-docs` (URL percent-encoded), `x-kestrom-kb-calc`, and optional `x-kestrom-kb-gate` when `--gate` is enabled)
 - With `--enable-kb-api` only (disabled/`404` by default):
   - `GET /kb/status`
   - `POST /kb/query` (`{"question": "...", "as_of": "YYYY-MM-DD"}`)

@@ -9,10 +9,12 @@ Fraction-based rule evaluation.
 Commands (Experimental):
   kestrom kb index KB_DIR DB_PATH [--embed-model MODEL] [--no-dense]
       build or incrementally update the SQLite knowledge index from KB_DIR
-  kestrom kb query DB_PATH QUESTION [--top-k N] [--as-of DATE] [--embed-model MODEL] [--rerank-model MODEL] [--low F] [--high F]
+  kestrom kb query DB_PATH QUESTION [--top-k N] [--as-of DATE] [--embed-model MODEL] [--rerank-model MODEL] [--gate GATE.npz] [--gate-threshold F] [--low F] [--high F]
       query the knowledge index with hybrid retrieval, post-retrieval graph resolution, and 3-band gating
   kestrom kb eval-rule RULE_FILE ARGS_JSON
       evaluate a structured rule file deterministically using exact Fraction arithmetic
+  kestrom kb train-gate DB_PATH TRAIN.json OUT.npz [--embed-model MODEL] [--no-dense] [--threshold F] [--l2 F] [--lr F] [--steps N]
+      fit a tiny linear abstention gate (dense query embedding + scalar retrieval features) into a pickle-free .npz
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import json
 import math
 import re
 import sqlite3
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Sequence
@@ -32,11 +35,13 @@ from typing import Any, Sequence
 import numpy as np
 
 SCHEMA_VERSION = "1"
+GATE_FORMAT_VERSION = "kestrom_kb_gate_v1"
 RRF_K = 60
 RETRIEVE_DEPTH = 50
 RERANK_POOL = 30
 DEFAULT_LOW_THRESHOLD = 0.15
 DEFAULT_HIGH_THRESHOLD = 0.45
+DEFAULT_GATE_THRESHOLD = 0.5
 MAX_EXCEPTIONS_PER_DOC = 3
 
 SUPPORTED_DOC_EXTS = {".md", ".txt"}
@@ -1620,6 +1625,360 @@ def _fetch_doc_content(
     return {"text": text, "rule": None, "rows": []}
 
 
+def _extract_gate_features(
+    q_vec: np.ndarray | None,
+    dense_sims: np.ndarray | None,
+    bm25_ranked: list[tuple[str, tuple[float, int, str]]],
+    rrf_scores: dict[str, float],
+    pool_ids: list[str],
+    *,
+    use_emb: bool,
+) -> np.ndarray:
+    """Build fixed-order linear gate feature vector from query embedding and scalar retrieval signals."""
+    if dense_sims is not None and dense_sims.size > 0:
+        s = np.sort(np.asarray(dense_sims, dtype=np.float32))[::-1]
+        top1_dense = float(s[0])
+        top5_dense = float(s[:5].mean())
+        gap_top5 = top1_dense - top5_dense
+        gap_med = top1_dense - float(np.median(s))
+    else:
+        top1_dense = 0.0
+        top5_dense = 0.0
+        gap_top5 = 0.0
+        gap_med = 0.0
+    top1_bm25 = (float(bm25_ranked[0][1][0]) / 20.0) if bm25_ranked else 0.0
+    top1_rrf = (float(rrf_scores[pool_ids[0]]) * 30.0) if pool_ids else 0.0
+    scalar = np.array([top1_dense, top5_dense, gap_top5, gap_med, top1_bm25, top1_rrf], dtype=np.float32)
+    if use_emb:
+        if q_vec is None:
+            raise ValueError("gate requires dense query embeddings")
+        return np.concatenate([np.asarray(q_vec, dtype=np.float32).reshape(-1), scalar])
+    return scalar
+
+
+class GateModel:
+    """Linear abstention gate serialized safely as a pickle-free .npz artifact."""
+
+    def __init__(
+        self,
+        w: np.ndarray,
+        b: float,
+        mu: np.ndarray,
+        sd: np.ndarray,
+        *,
+        threshold: float = DEFAULT_GATE_THRESHOLD,
+        embed_model: str | None = None,
+        use_emb: bool = True,
+        meta: dict[str, Any] | None = None,
+    ):
+        self.w = np.asarray(w, dtype=np.float32).reshape(-1)
+        self.b = float(b)
+        self.mu = np.asarray(mu, dtype=np.float32).reshape(-1)
+        self.sd = np.asarray(sd, dtype=np.float32).reshape(-1)
+        dim = self.w.shape[0]
+        if dim == 0 or self.mu.shape != (dim,) or self.sd.shape != (dim,):
+            raise ValueError("invalid gate parameter shapes")
+        if not (np.all(np.isfinite(self.w)) and np.isfinite(self.b) and np.all(np.isfinite(self.mu)) and np.all(np.isfinite(self.sd))):
+            raise ValueError("gate parameters contain non-finite values")
+        if np.any(self.sd <= 0):
+            raise ValueError("gate scale parameters must be positive")
+        self.threshold = float(threshold)
+        self.embed_model = embed_model
+        self.use_emb = bool(use_emb)
+        self.meta = dict(meta or {})
+
+    def predict_proba(self, feats: np.ndarray) -> np.ndarray:
+        """Compute in-domain probabilities for shape (N, D) or (D,) feature arrays."""
+        arr = np.asarray(feats, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2 or arr.shape[1] != self.w.shape[0]:
+            raise ValueError(f"gate feature dim mismatch: got {arr.shape[-1] if arr.ndim >= 1 else None}, expected {self.w.shape[0]}")
+        z = (arr - self.mu) / self.sd
+        logits = np.clip(z @ self.w + self.b, -40.0, 40.0)
+        return (1.0 / (1.0 + np.exp(-logits))).astype(np.float32)
+
+    def predict_one(self, feat: np.ndarray) -> float:
+        """Compute scalar in-domain probability for a single feature vector."""
+        arr = np.asarray(feat, dtype=np.float32)
+        if arr.ndim != 1 or arr.shape[0] != self.w.shape[0]:
+            raise ValueError(f"gate feature dim mismatch: got {arr.shape}, expected ({self.w.shape[0]},)")
+        return float(self.predict_proba(arr)[0])
+
+    def save(self, path: str | Path) -> Path:
+        """Save gate parameters and UTF-8 JSON metadata to a pickle-free .npz file."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        meta_obj = {
+            **self.meta,
+            "format": GATE_FORMAT_VERSION,
+            "threshold": self.threshold,
+            "embed_model": self.embed_model,
+            "use_emb": self.use_emb,
+            "feat_dim": int(self.w.shape[0]),
+        }
+        meta_bytes = np.frombuffer(json.dumps(meta_obj, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)
+        with out.open("wb") as f:
+            np.savez(
+                f,
+                w=self.w,
+                b=np.array([self.b], dtype=np.float32),
+                mu=self.mu,
+                sd=self.sd,
+                meta_json=meta_bytes,
+            )
+        return out
+
+    @classmethod
+    def load(cls, path: str | Path) -> GateModel:
+        """Load and validate a GateModel from a .npz file without pickle deserialization."""
+        p = Path(path)
+        if not p.exists():
+            raise ValueError(f"gate artifact not found: {p}")
+        try:
+            with np.load(str(p), allow_pickle=False) as data:
+                for req in ("w", "b", "mu", "sd", "meta_json"):
+                    if req not in data:
+                        raise ValueError(f"missing {req!r} in gate artifact: {p}")
+                raw_meta = np.asarray(data["meta_json"], dtype=np.uint8).tobytes().decode("utf-8")
+                meta = json.loads(raw_meta)
+                if not isinstance(meta, dict) or meta.get("format") != GATE_FORMAT_VERSION:
+                    raise ValueError(f"unsupported gate artifact format in {p}")
+                b_arr = np.asarray(data["b"], dtype=np.float32).reshape(-1)
+                if b_arr.shape != (1,):
+                    raise ValueError(f"invalid bias shape in gate artifact: {p}")
+                return cls(
+                    np.asarray(data["w"], dtype=np.float32),
+                    float(b_arr[0]),
+                    np.asarray(data["mu"], dtype=np.float32),
+                    np.asarray(data["sd"], dtype=np.float32),
+                    threshold=float(meta.get("threshold", DEFAULT_GATE_THRESHOLD)),
+                    embed_model=meta.get("embed_model"),
+                    use_emb=bool(meta.get("use_emb", True)),
+                    meta=meta,
+                )
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"invalid gate artifact {p}: {e}") from e
+
+
+def _auroc_binary(labels: np.ndarray, scores: np.ndarray) -> float:
+    pos = scores[labels == 1]
+    neg = scores[labels == 0]
+    if pos.size == 0 or neg.size == 0:
+        return 0.0
+    diff = pos[:, None] - neg[None, :]
+    wins = float((diff > 0).sum() + 0.5 * (diff == 0).sum())
+    return round(wins / float(pos.size * neg.size), 4)
+
+
+def _retrieve_rrf_candidates(
+    conn: sqlite3.Connection,
+    question: str,
+    *,
+    q_vec: np.ndarray | None = None,
+    chunk_rows: list[tuple[int, str, str, bytes]] | None = None,
+    chunk_mat: np.ndarray | None = None,
+) -> tuple[
+    list[str],
+    list[tuple[str, tuple[float, int, str]]],
+    dict[str, tuple[float, int, str]],
+    np.ndarray | None,
+    dict[str, float],
+    dict[str, tuple[int, str]],
+    list[str],
+]:
+    fts_expr, q_tokens = _fts_query_expr(question)
+    bm25_best_doc: dict[str, tuple[float, int, str]] = {}
+    if fts_expr:
+        sql = """
+            SELECT c.chunk_id, c.doc_id, c.text, -bm25(chunks_fts) AS score
+            FROM chunks_fts
+            JOIN chunks c ON chunks_fts.rowid = c.chunk_id
+            WHERE chunks_fts MATCH ?
+            ORDER BY bm25(chunks_fts)
+            LIMIT ?
+        """
+        for cid, did, ctext, sc in conn.execute(sql, (fts_expr, RETRIEVE_DEPTH * 3)).fetchall():
+            sc_f = max(0.0, float(sc))
+            if did not in bm25_best_doc or sc_f > bm25_best_doc[did][0]:
+                bm25_best_doc[did] = (sc_f, int(cid), ctext)
+    bm25_ranked = sorted(bm25_best_doc.items(), key=lambda x: (-x[1][0], x[0]))[:RETRIEVE_DEPTH]
+
+    dense_best_doc: dict[str, tuple[float, int, str]] = {}
+    sims: np.ndarray | None = None
+    if q_vec is not None and chunk_rows and chunk_mat is not None and chunk_mat.size > 0:
+        sims = chunk_mat @ q_vec
+        for idx, sim in enumerate(sims.tolist()):
+            cid, did, ctext, _ = chunk_rows[idx]
+            if did not in dense_best_doc or sim > dense_best_doc[did][0]:
+                dense_best_doc[did] = (float(sim), int(cid), ctext)
+    dense_ranked = sorted(dense_best_doc.items(), key=lambda x: (-x[1][0], x[0]))[:RETRIEVE_DEPTH]
+
+    rrf_scores: dict[str, float] = {}
+    best_chunk_for_doc: dict[str, tuple[int, str]] = {}
+    best_rrf_rank: dict[str, int] = {}
+    for ranked in (bm25_ranked, dense_ranked):
+        for rank, (did, (_sc, cid, ctext)) in enumerate(ranked):
+            rrf_scores[did] = rrf_scores.get(did, 0.0) + 1.0 / (RRF_K + rank + 1)
+            if did not in best_rrf_rank or rank < best_rrf_rank[did]:
+                best_rrf_rank[did] = rank
+                best_chunk_for_doc[did] = (cid, ctext)
+    pool_ids = sorted(rrf_scores, key=lambda d: (-rrf_scores[d], d))[:RERANK_POOL]
+    return q_tokens, bm25_ranked, dense_best_doc, sims, rrf_scores, best_chunk_for_doc, pool_ids
+
+
+def train_gate(
+    db_path: str | Path,
+    examples: list[dict[str, Any]],
+    out_path: str | Path | None = None,
+    *,
+    embed_model: str | None = None,
+    use_dense: bool = True,
+    embedder: Embedder | None = None,
+    threshold: float = DEFAULT_GATE_THRESHOLD,
+    l2: float = 2.0,
+    lr: float = 0.05,
+    steps: int = 180,
+) -> tuple[GateModel, dict[str, Any]]:
+    """Train a fast NumPy AdamW logistic abstention gate over KB query embeddings and retrieval features."""
+    if not examples:
+        raise ValueError("examples must be non-empty")
+    questions: list[str] = []
+    labels: list[float] = []
+    for idx, ex in enumerate(examples):
+        if not isinstance(ex, dict):
+            raise ValueError(f"example {idx} must be an object")
+        q = ex.get("question")
+        if not isinstance(q, str) or not q.strip():
+            raise ValueError(f"example {idx} requires non-empty string 'question'")
+        if "label" in ex:
+            raw_y = ex["label"]
+            y_val = 1.0 if (raw_y is True or raw_y == 1) else (0.0 if (raw_y is False or raw_y == 0) else None)
+        elif "in_domain" in ex and isinstance(ex["in_domain"], bool):
+            y_val = 1.0 if ex["in_domain"] else 0.0
+        else:
+            y_val = None
+        if y_val is None:
+            raise ValueError(f"example {idx} requires binary 'label' (0/1/bool) or boolean 'in_domain'")
+        questions.append(q)
+        labels.append(y_val)
+
+    y_arr = np.asarray(labels, dtype=np.float64)
+    n_pos = int((y_arr == 1.0).sum())
+    n_neg = int((y_arr == 0.0).sum())
+    if n_pos == 0 or n_neg == 0:
+        raise ValueError("train_gate requires at least 1 positive and 1 negative example")
+
+    t_total0 = time.perf_counter()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        meta_embed = conn.execute("SELECT value FROM meta WHERE key = 'embed_model'").fetchone()
+        active_embed = (
+            (embed_model or (getattr(embedder, "model_name", None) if embedder is not None else None) or (meta_embed[0] if meta_embed else None))
+            if use_dense
+            else None
+        )
+        chunk_rows = (
+            conn.execute("SELECT chunk_id, doc_id, text, emb FROM chunks WHERE emb IS NOT NULL").fetchall()
+            if active_embed
+            else []
+        )
+        use_emb = bool(active_embed and chunk_rows)
+        chunk_mat = (
+            np.vstack([np.frombuffer(r[3], dtype=np.float16).astype(np.float32) for r in chunk_rows])
+            if use_emb
+            else None
+        )
+        q_vecs: np.ndarray | None = None
+        if use_emb:
+            if embedder is None:
+                embedder = Embedder(active_embed)
+            q_vecs = embedder.encode(questions)
+
+        feats = []
+        for i, q in enumerate(questions):
+            qv = q_vecs[i] if q_vecs is not None else None
+            _qt, bm25_ranked, _dbest, sims, rrf_scores, _bchunk, pool_ids = _retrieve_rrf_candidates(
+                conn,
+                q,
+                q_vec=qv,
+                chunk_rows=chunk_rows,
+                chunk_mat=chunk_mat,
+            )
+            feats.append(_extract_gate_features(qv, sims, bm25_ranked, rrf_scores, pool_ids, use_emb=use_emb))
+    finally:
+        conn.close()
+
+    t_fit0 = time.perf_counter()
+    X = np.vstack(feats).astype(np.float64)
+    mu = X.mean(axis=0)
+    sd = np.maximum(X.std(axis=0), 1e-4)
+    Xn = (X - mu) / sd
+
+    dim = Xn.shape[1]
+    w = np.zeros(dim, dtype=np.float64)
+    b = 0.0
+    m_w = np.zeros(dim, dtype=np.float64)
+    v_w = np.zeros(dim, dtype=np.float64)
+    m_b = 0.0
+    v_b = 0.0
+    beta1, beta2, eps = 0.9, 0.999, 1e-8
+    sample_w = np.where(y_arr == 1.0, 0.5 / float(n_pos), 0.5 / float(n_neg))
+    for step in range(1, max(1, int(steps)) + 1):
+        logits = np.clip(Xn @ w + b, -40.0, 40.0)
+        p = 1.0 / (1.0 + np.exp(-logits))
+        diff = (p - y_arr) * sample_w
+        g_w = Xn.T @ diff
+        g_b = float(diff.sum())
+        w *= 1.0 - float(lr) * float(l2)
+        b *= 1.0 - float(lr) * float(l2)
+        m_w = beta1 * m_w + (1.0 - beta1) * g_w
+        v_w = beta2 * v_w + (1.0 - beta2) * (g_w * g_w)
+        m_b = beta1 * m_b + (1.0 - beta1) * g_b
+        v_b = beta2 * v_b + (1.0 - beta2) * (g_b * g_b)
+        m_w_hat = m_w / (1.0 - beta1**step)
+        v_w_hat = v_w / (1.0 - beta2**step)
+        m_b_hat = m_b / (1.0 - beta1**step)
+        v_b_hat = v_b / (1.0 - beta2**step)
+        w -= float(lr) * m_w_hat / (np.sqrt(v_w_hat) + eps)
+        b -= float(lr) * m_b_hat / (math.sqrt(v_b_hat) + eps)
+    fit_sec = round(time.perf_counter() - t_fit0, 4)
+
+    gate_model = GateModel(
+        w.astype(np.float32),
+        float(b),
+        mu.astype(np.float32),
+        sd.astype(np.float32),
+        threshold=float(threshold),
+        embed_model=active_embed if use_emb else None,
+        use_emb=use_emb,
+        meta={"n_examples": len(examples), "n_pos": n_pos, "n_neg": n_neg},
+    )
+    train_probs = gate_model.predict_proba(X.astype(np.float32))
+    train_acc = round(float(((train_probs >= float(threshold)).astype(np.float64) == y_arr).mean()), 4)
+    train_auroc = _auroc_binary(y_arr.astype(np.int64), train_probs)
+    if out_path is not None:
+        gate_model.save(out_path)
+    total_sec = round(time.perf_counter() - t_total0, 4)
+    report = {
+        "n_examples": len(examples),
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "feat_dim": dim,
+        "use_emb": use_emb,
+        "embed_model": gate_model.embed_model,
+        "threshold": float(threshold),
+        "train_accuracy": train_acc,
+        "train_auroc": train_auroc,
+        "fit_sec": fit_sec,
+        "train_sec": total_sec,
+        "out_path": str(out_path) if out_path is not None else None,
+    }
+    return gate_model, report
+
+
 def query_kb(
     db_path: str | Path,
     question: str,
@@ -1629,19 +1988,24 @@ def query_kb(
     embed_model: str | None = None,
     rerank_model: str | None = None,
     use_dense: bool = True,
+    gate: GateModel | str | Path | None = None,
+    gate_threshold: float | None = None,
     low_threshold: float = DEFAULT_LOW_THRESHOLD,
     high_threshold: float = DEFAULT_HIGH_THRESHOLD,
     embedder: Embedder | None = None,
     reranker: Reranker | None = None,
     include_core_on_bypass: bool = False,
 ) -> dict[str, Any]:
-    """Query KB with hybrid search (FTS5+dense RRF), optional reranker, graph resolution, and 3-band gating."""
+    """Query KB with hybrid search (FTS5+dense RRF), optional gate/reranker, graph resolution, and 3-band gating."""
     if as_of is not None:
         if not isinstance(as_of, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of.strip()):
             raise ValueError("as_of must be an ISO YYYY-MM-DD date string")
         as_of_date = dt.date.fromisoformat(as_of.strip()).isoformat()
     else:
         as_of_date = dt.date.today().isoformat()
+    gate_obj: GateModel | None = (
+        gate if isinstance(gate, GateModel) else (GateModel.load(gate) if gate is not None else None)
+    )
     conn = sqlite3.connect(str(db_path))
     try:
         doc_rows = conn.execute("SELECT doc_id, rel_path, kind, title, body, meta_json FROM documents").fetchall()
@@ -1674,54 +2038,64 @@ def query_kb(
             if use_dense
             else None
         )
+        if gate_obj is not None and gate_obj.use_emb:
+            if not active_embed or (gate_obj.embed_model and gate_obj.embed_model != active_embed):
+                raise ValueError(f"gate embed_model mismatch: gate={gate_obj.embed_model!r} index={active_embed!r}")
 
-        # 1. FTS5 BM25
-        fts_expr, q_tokens = _fts_query_expr(question)
-        bm25_best_doc: dict[str, tuple[float, int, str]] = {}
-        if fts_expr:
-            sql = """
-                SELECT c.chunk_id, c.doc_id, c.text, -bm25(chunks_fts) AS score
-                FROM chunks_fts
-                JOIN chunks c ON chunks_fts.rowid = c.chunk_id
-                WHERE chunks_fts MATCH ?
-                ORDER BY bm25(chunks_fts)
-                LIMIT ?
-            """
-            for cid, did, ctext, sc in conn.execute(sql, (fts_expr, RETRIEVE_DEPTH * 3)).fetchall():
-                sc_f = max(0.0, float(sc))
-                if did not in bm25_best_doc or sc_f > bm25_best_doc[did][0]:
-                    bm25_best_doc[did] = (sc_f, int(cid), ctext)
-
-        bm25_ranked = sorted(bm25_best_doc.items(), key=lambda x: (-x[1][0], x[0]))[:RETRIEVE_DEPTH]
-
-        # 2. Dense similarity if embeddings exist
-        dense_best_doc: dict[str, tuple[float, int, str]] = {}
+        q_vec: np.ndarray | None = None
+        chunk_rows: list[tuple[int, str, str, bytes]] = []
+        chunk_mat: np.ndarray | None = None
         if active_embed:
             chunk_rows = conn.execute("SELECT chunk_id, doc_id, text, emb FROM chunks WHERE emb IS NOT NULL").fetchall()
             if chunk_rows:
                 if embedder is None:
                     embedder = Embedder(active_embed)
                 q_vec = embedder.encode([question])[0]
-                mat = np.vstack([np.frombuffer(r[3], dtype=np.float16).astype(np.float32) for r in chunk_rows])
-                sims = mat @ q_vec
-                for idx, sim in enumerate(sims.tolist()):
-                    cid, did, ctext, _ = chunk_rows[idx]
-                    if did not in dense_best_doc or sim > dense_best_doc[did][0]:
-                        dense_best_doc[did] = (float(sim), int(cid), ctext)
-        dense_ranked = sorted(dense_best_doc.items(), key=lambda x: (-x[1][0], x[0]))[:RETRIEVE_DEPTH]
+                chunk_mat = np.vstack([np.frombuffer(r[3], dtype=np.float16).astype(np.float32) for r in chunk_rows])
 
-        # 3. RRF Fusion
-        rrf_scores: dict[str, float] = {}
-        best_chunk_for_doc: dict[str, tuple[int, str]] = {}
-        best_rrf_rank: dict[str, int] = {}
-        for ranked in (bm25_ranked, dense_ranked):
-            for rank, (did, (_sc, cid, ctext)) in enumerate(ranked):
-                rrf_scores[did] = rrf_scores.get(did, 0.0) + 1.0 / (RRF_K + rank + 1)
-                if did not in best_rrf_rank or rank < best_rrf_rank[did]:
-                    best_rrf_rank[did] = rank
-                    best_chunk_for_doc[did] = (cid, ctext)
+        # 1-3. FTS5 BM25 + Dense similarity + RRF Fusion
+        q_tokens, bm25_ranked, dense_best_doc, sims, rrf_scores, best_chunk_for_doc, pool_ids = _retrieve_rrf_candidates(
+            conn,
+            question,
+            q_vec=q_vec,
+            chunk_rows=chunk_rows,
+            chunk_mat=chunk_mat,
+        )
 
-        pool_ids = sorted(rrf_scores, key=lambda d: (-rrf_scores[d], d))[:RERANK_POOL]
+        # 3.5 Optional fast learned 2-stage abstention gate (before cross-encoder reranker)
+        gate_score: float | None = None
+        gate_passed = False
+        if gate_obj is not None:
+            feat = _extract_gate_features(
+                q_vec,
+                sims,
+                bm25_ranked,
+                rrf_scores,
+                pool_ids,
+                use_emb=gate_obj.use_emb,
+            )
+            gate_score = gate_obj.predict_one(feat)
+            eff_thr = gate_obj.threshold if gate_threshold is None else float(gate_threshold)
+            if gate_score < eff_thr:
+                core_docs: list[dict[str, Any]] = []
+                if include_core_on_bypass:
+                    _, core_docs, _ = resolve_graph(
+                        [], docs_by_id, superseded_by, exceptions_for, as_of=as_of_date, top_k=top_k
+                    )
+                    for item in core_docs:
+                        item.update(_fetch_doc_content(conn, item["doc_id"], docs_by_id, q_tokens))
+                gscore_r = round(gate_score, 6)
+                return {
+                    "question": question,
+                    "as_of": as_of_date,
+                    "band": "bypass",
+                    "top_score": gscore_r,
+                    "gate_score": gscore_r,
+                    "hits": [],
+                    "core_docs": core_docs,
+                    "resolution_log": [{"event": "gate_bypass", "gate_score": gscore_r, "threshold": eff_thr}],
+                }
+            gate_passed = True
 
         # 4. Scoring (Cross-encoder reranker if available, else calibrated BM25/Dense score)
         raw_candidates: list[dict[str, Any]] = []
@@ -1749,7 +2123,7 @@ def query_kb(
             for did in pool_ids:
                 d = docs_by_id[did]
                 ctext = best_chunk_for_doc[did][1]
-                bm_sc = bm25_best_doc[did][0] if did in bm25_best_doc else 0.0
+                bm_sc = bm25_best_doc_sc(bm25_ranked, did)
                 dn_sc = dense_best_doc[did][0] if did in dense_best_doc else 0.0
                 overlap = (len(qset & set(tokenize_fts(ctext))) / max(1, len(qset))) if qset else 0.0
                 if bm_sc > 0:
@@ -1775,18 +2149,19 @@ def query_kb(
         )
 
         top_score = resolved_hits[0]["score"] if resolved_hits else 0.0
-        if not resolved_hits or top_score < low_threshold:
+        if not resolved_hits or (not gate_passed and top_score < low_threshold):
             band = "bypass"
             if not include_core_on_bypass:
                 core_docs = []
             resolved_hits = []
         else:
             band = "soft" if top_score < high_threshold else "strong"
-            resolved_hits = [
+            filtered_hits = [
                 h
                 for h in resolved_hits
                 if h["score"] >= low_threshold or str(h.get("reason") or "").startswith("exception_of:")
             ]
+            resolved_hits = filtered_hits if filtered_hits else (resolved_hits[:top_k] if gate_passed else [])
 
         for item in core_docs:
             fetched = _fetch_doc_content(conn, item["doc_id"], docs_by_id, q_tokens)
@@ -1795,7 +2170,7 @@ def query_kb(
             fetched = _fetch_doc_content(conn, item["doc_id"], docs_by_id, q_tokens, best_chunk_text=item.get("chunk_text"))
             item.update(fetched)
 
-        return {
+        out_res: dict[str, Any] = {
             "question": question,
             "as_of": as_of_date,
             "band": band,
@@ -1804,8 +2179,18 @@ def query_kb(
             "core_docs": core_docs,
             "resolution_log": res_log,
         }
+        if gate_score is not None:
+            out_res["gate_score"] = round(gate_score, 6)
+        return out_res
     finally:
         conn.close()
+
+
+def bm25_best_doc_sc(bm25_ranked: list[tuple[str, tuple[float, int, str]]], did: str) -> float:
+    for d, (sc, _cid, _ct) in bm25_ranked:
+        if d == did:
+            return sc
+    return 0.0
 
 
 def _format_table_markdown(rows: list[dict[str, Any]]) -> str:
@@ -1930,6 +2315,8 @@ def query_cli(*argv: str) -> None:
     p.add_argument("--as-of", default=None, help="Reference ISO date YYYY-MM-DD (default: today)")
     p.add_argument("--embed-model", default=None, help="Optional dense embedding model")
     p.add_argument("--rerank-model", default=None, help="Optional cross-encoder reranker model")
+    p.add_argument("--gate", default=None, help="Optional trained .npz abstention gate")
+    p.add_argument("--gate-threshold", type=float, default=None, help="Override threshold for --gate")
     p.add_argument("--low", type=float, default=DEFAULT_LOW_THRESHOLD, help="Bypass threshold")
     p.add_argument("--high", type=float, default=DEFAULT_HIGH_THRESHOLD, help="Strong hit threshold")
     args = p.parse_args(argv)
@@ -1940,10 +2327,46 @@ def query_cli(*argv: str) -> None:
         as_of=args.as_of,
         embed_model=args.embed_model,
         rerank_model=args.rerank_model,
+        gate=args.gate,
+        gate_threshold=args.gate_threshold,
         low_threshold=args.low,
         high_threshold=args.high,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def train_gate_cli(*argv: str) -> None:
+    """Train a fast NumPy linear abstention gate from JSON/JSONL examples and save to .npz."""
+    if not argv:
+        raise SystemExit(__doc__)
+    p = argparse.ArgumentParser(prog="kestrom kb train-gate", description=train_gate_cli.__doc__)
+    p.add_argument("db_path", help="SQLite index path")
+    p.add_argument("train_file", help="Path to JSON list or JSONL of {question, label|in_domain}")
+    p.add_argument("out_npz", help="Output .npz gate artifact path")
+    p.add_argument("--embed-model", default=None, help="Optional dense embedding model")
+    p.add_argument("--no-dense", action="store_true", help="Train on scalar retrieval features only")
+    p.add_argument("--threshold", type=float, default=DEFAULT_GATE_THRESHOLD, help="Default decision threshold")
+    p.add_argument("--l2", type=float, default=2.0, help="Decoupled AdamW weight decay")
+    p.add_argument("--lr", type=float, default=0.05, help="Learning rate")
+    p.add_argument("--steps", type=int, default=180, help="Gradient steps")
+    args = p.parse_args(argv)
+    raw = Path(args.train_file).read_text(encoding="utf-8").strip()
+    if raw.startswith("["):
+        examples = json.loads(raw)
+    else:
+        examples = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+    _, rep = train_gate(
+        args.db_path,
+        examples,
+        out_path=args.out_npz,
+        embed_model=args.embed_model,
+        use_dense=not args.no_dense,
+        threshold=args.threshold,
+        l2=args.l2,
+        lr=args.lr,
+        steps=args.steps,
+    )
+    print(json.dumps(rep, ensure_ascii=False, indent=2))
 
 
 def eval_rule_cli(*argv: str) -> None:

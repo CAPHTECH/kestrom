@@ -13,8 +13,9 @@ local LLM backend (verified with `llama-server` for GGUF; API-compatible endpoin
 Command (Experimental):
   kestrom serve KB_DIR UPSTREAM_URL [--db DB_PATH] [--host HOST] [--port PORT] [--model NAME]
                 [--upstream-model NAME] [--embed-model MODEL] [--rerank-model MODEL] [--no-dense]
-                [--watch] [--low F] [--high F] [--top-k N] [--no-calc] [--no-cache-prompt]
-                [--no-chat-template-kwargs] [--enable-kb-api] [--api-key KEY] [--allowed-hosts CSV]
+                [--gate GATE.npz] [--gate-threshold F] [--watch] [--low F] [--high F] [--top-k N]
+                [--no-calc] [--no-cache-prompt] [--no-chat-template-kwargs] [--enable-kb-api]
+                [--api-key KEY] [--allowed-hosts CSV]
 """
 from __future__ import annotations
 
@@ -303,6 +304,8 @@ class GatewayState:
         embed_model: str | None = None,
         rerank_model: str | None = None,
         use_dense: bool = True,
+        gate_path: str | Path | None = None,
+        gate_threshold: float | None = None,
         low_threshold: float = kb.DEFAULT_LOW_THRESHOLD,
         high_threshold: float = kb.DEFAULT_HIGH_THRESHOLD,
         top_k: int = 5,
@@ -325,6 +328,13 @@ class GatewayState:
         self.embed_model = embed_model
         self.rerank_model = rerank_model
         self.use_dense = use_dense and bool(embed_model)
+        self.gate = kb.GateModel.load(gate_path) if gate_path else None
+        self.gate_threshold = gate_threshold
+        if self.gate is not None and self.gate.use_emb:
+            if not self.use_dense:
+                raise ValueError("gate requires dense embeddings (--embed-model without --no-dense)")
+            if self.gate.embed_model and self.embed_model and self.gate.embed_model != self.embed_model:
+                raise ValueError(f"gate embed_model mismatch: {self.gate.embed_model!r} != {self.embed_model!r}")
         self.low_threshold = low_threshold
         self.high_threshold = high_threshold
         self.top_k = top_k
@@ -373,6 +383,9 @@ class GatewayState:
                 as_of=as_of,
                 embed_model=self.embed_model if self.use_dense else None,
                 rerank_model=self.rerank_model,
+                use_dense=self.use_dense,
+                gate=self.gate,
+                gate_threshold=self.gate_threshold,
                 low_threshold=self.low_threshold,
                 high_threshold=self.high_threshold,
                 embedder=self.embedder,
@@ -679,6 +692,8 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
                 "x-kestrom-kb-score": f"{kb_res.get('top_score', 0.0):.4f}",
                 "x-kestrom-kb-calc": calc_status,
             }
+            if kb_res.get("gate_score") is not None:
+                kb_headers["x-kestrom-kb-gate"] = f"{kb_res['gate_score']:.4f}"
 
             if payload.get("stream"):
                 self._proxy_stream("/v1/chat/completions", forward_payload, kb_headers)
@@ -797,6 +812,8 @@ def serve_cli(*argv: str) -> None:
     p.add_argument("--embed-model", default=None, help="Dense embedding model (e.g. BAAI/bge-m3)")
     p.add_argument("--rerank-model", default=None, help="Cross-encoder reranker (e.g. BAAI/bge-reranker-v2-m3)")
     p.add_argument("--no-dense", action="store_true", help="Disable dense embeddings (FTS5 BM25 only)")
+    p.add_argument("--gate", default=None, help="Optional .npz abstention gate before cross-encoder reranking")
+    p.add_argument("--gate-threshold", type=float, default=None, help="Override decision threshold for --gate")
     p.add_argument("--watch", action="store_true", help="Watch KB_DIR for live incremental updates")
     p.add_argument("--low", type=float, default=kb.DEFAULT_LOW_THRESHOLD, help="Bypass threshold")
     p.add_argument("--high", type=float, default=kb.DEFAULT_HIGH_THRESHOLD, help="Strong hit threshold")
@@ -831,6 +848,8 @@ def serve_cli(*argv: str) -> None:
         embed_model=args.embed_model,
         rerank_model=args.rerank_model,
         use_dense=not args.no_dense,
+        gate_path=args.gate,
+        gate_threshold=args.gate_threshold,
         low_threshold=args.low,
         high_threshold=args.high,
         top_k=args.top_k,
