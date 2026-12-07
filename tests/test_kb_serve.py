@@ -1044,6 +1044,219 @@ def test_extract_rules_priority_list_schema_grounding_and_topic_switch(tmp_path:
     assert res[0]["outputs"]["out"] == 10
 
 
+def test_train_gate_npz_2stage_bypass_and_validation(tmp_path: Path) -> None:
+    import sqlite3
+
+    import numpy as np
+
+    class _DummyEmb:
+        model_name = "dummy-emb"
+
+        def encode(self, texts):
+            rows = []
+            for t in texts:
+                if "給与" in t or "支給" in t:
+                    v = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                elif "古い" in t or "廃止" in t:
+                    v = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+                else:
+                    v = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+                rows.append(v)
+            return np.vstack(rows)
+
+    class _LowReranker:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def score(self, pairs):
+            self.calls += 1
+            return [0.05] * len(pairs)
+
+    kb_dir = tmp_path / "kb_gate"
+    (kb_dir / "docs").mkdir(parents=True)
+    (kb_dir / "docs" / "salary.md").write_text(
+        "---\nid: salary_doc\ntitle: 給与規定\n---\n給与支給日は毎月25日です。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "docs" / "old.md").write_text(
+        "---\nid: old_policy\ntitle: 廃止規定\nvalid_until: 2024-01-01\n---\n廃止された古い規定です。\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "kb.sqlite"
+    emb = _DummyEmb()
+    kb.build_index(kb_dir, db_path, use_dense=True, embedder=emb)
+
+    gate_npz = tmp_path / "gate.npz"
+    examples = [
+        {"question": "給与支給日はいつですか？", "label": 1},
+        {"question": "給与の支給について教えて", "in_domain": True},
+        {"question": "明日の天気は晴れですか？", "label": 0},
+        {"question": "Pythonでリストを並べ替える方法", "in_domain": False},
+    ]
+    gate_model, rep = kb.train_gate(db_path, examples, out_path=gate_npz, embedder=emb, threshold=0.5)
+    assert gate_npz.exists()
+    assert rep["use_emb"] is True
+    assert rep["embed_model"] == "dummy-emb"
+    assert gate_model.w.shape == (10,)
+
+    with np.load(str(gate_npz), allow_pickle=False) as d:
+        for k in ("w", "b", "mu", "sd", "meta_json"):
+            assert k in d
+        meta = json.loads(np.asarray(d["meta_json"], dtype=np.uint8).tobytes().decode("utf-8"))
+        assert meta["format"] == kb.GATE_FORMAT_VERSION
+
+    # Corrupt gate validation (non-positive sd)
+    bad_npz = tmp_path / "bad_gate.npz"
+    kb.GateModel(gate_model.w, gate_model.b, gate_model.mu, gate_model.sd).save(bad_npz)
+    with np.load(str(bad_npz), allow_pickle=False) as d:
+        np.savez(str(bad_npz), w=d["w"], b=d["b"], mu=d["mu"], sd=np.zeros_like(d["sd"]), meta_json=d["meta_json"])
+    with pytest.raises(ValueError):
+        kb.GateModel.load(bad_npz)
+
+    rer = _LowReranker()
+    # Out-of-domain query short-circuits before reranker
+    res_out = kb.query_kb(db_path, "明日の天気は？", gate=gate_npz, embedder=emb, reranker=rer)
+    assert res_out["band"] == "bypass"
+    assert rer.calls == 0
+    assert "gate_score" in res_out
+    assert res_out["resolution_log"][0]["event"] == "gate_bypass"
+
+    # Gate-passed in-domain query is NOT re-bypassed even with low reranker score (0.05 < 0.15)
+    res_in = kb.query_kb(db_path, "給与支給日はいつ？", gate=gate_npz, gate_threshold=0.1, embedder=emb, reranker=rer)
+    assert rer.calls == 1
+    assert res_in["band"] == "soft"
+    assert res_in["hits"][0]["doc_id"] == "salary_doc"
+    assert "gate_score" in res_in
+
+    # Even if gate passes (threshold=0.0), expired-only FTS/dense match still bypasses after resolve_graph
+    with sqlite3.connect(str(db_path)) as c:
+        c.execute("DELETE FROM documents WHERE doc_id = 'salary_doc'")
+        c.execute("DELETE FROM chunks WHERE doc_id = 'salary_doc'")
+        c.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+    res_exp = kb.query_kb(
+        db_path,
+        "廃止された古い規定について",
+        as_of="2026-01-01",
+        gate=gate_npz,
+        gate_threshold=0.0,
+        embedder=emb,
+        reranker=rer,
+    )
+    assert res_exp["band"] == "bypass"
+    assert res_exp["hits"] == []
+
+    # Validation failures on mismatched embed_model or use_dense=False
+    with pytest.raises(ValueError):
+        kb.query_kb(db_path, "給与支給日は？", gate=gate_npz, use_dense=False)
+    with pytest.raises(ValueError):
+        kb.query_kb(db_path, "給与支給日は？", gate=gate_npz, embed_model="other-model", embedder=emb)
+
+
+def test_serve_gate_header_and_sibling_rule_reuse(tmp_path: Path) -> None:
+    import numpy as np
+
+    class _DummyEmb:
+        model_name = "dummy-emb"
+
+        def encode(self, texts):
+            rows = []
+            for t in texts:
+                if "給与" in t or "計算" in t or "x=" in t:
+                    rows.append(np.array([1.0, 0.0], dtype=np.float32))
+                else:
+                    rows.append(np.array([0.0, 1.0], dtype=np.float32))
+            return np.vstack(rows)
+
+    kb_dir = tmp_path / "kb_srv"
+    (kb_dir / "rules").mkdir(parents=True)
+    rule_a = {
+        "kind": "rule",
+        "id": "rule_a",
+        "title": "ルールA",
+        "inputs": {"x": {"type": "int"}, "flag": {"type": "bool", "default": False}},
+        "outputs": {"out_a": {"expr": "x + (10 if flag else 0)"}},
+    }
+    rule_b = {
+        "kind": "rule",
+        "id": "rule_b",
+        "title": "ルールB",
+        "inputs": {"x": {"type": "int"}},
+        "outputs": {"out_b": {"expr": "x * 2"}},
+    }
+    rule_c = {
+        "kind": "rule",
+        "id": "rule_c",
+        "title": "ルールC",
+        "inputs": {"x": {"type": "int"}, "flag": {"type": "bool", "default": False}, "extra": {"type": "int"}},
+        "outputs": {"out_c": {"expr": "x + extra"}},
+    }
+    (kb_dir / "rules" / "rule_a.rule.json").write_text(json.dumps(rule_a, ensure_ascii=False), encoding="utf-8")
+    (kb_dir / "rules" / "rule_b.rule.json").write_text(json.dumps(rule_b, ensure_ascii=False), encoding="utf-8")
+    (kb_dir / "rules" / "rule_c.rule.json").write_text(json.dumps(rule_c, ensure_ascii=False), encoding="utf-8")
+
+    emb = _DummyEmb()
+    db_path = tmp_path / "srv.sqlite"
+    kb.build_index(kb_dir, db_path, use_dense=True, embedder=emb)
+    gate_npz = tmp_path / "srv_gate.npz"
+    kb.train_gate(
+        db_path,
+        [
+            {"question": "給与計算で x=100 を計算して", "label": 1},
+            {"question": "給与の計算ルールを適用して", "label": 1},
+            {"question": "Pythonのソート方法は？", "label": 0},
+            {"question": "フィボナッチ数列を書いて", "label": 0},
+        ],
+        out_path=gate_npz,
+        embedder=emb,
+    )
+
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", db_path=db_path, embed_model="dummy-emb", gate_path=gate_npz, embedder=emb)
+    upstream_calls = []
+
+    def _fake_upstream(_path: str, payload: dict):
+        upstream_calls.append(payload)
+        txt = payload["messages"][0]["content"]
+        if "Extract input values" in txt:
+            return 200, {}, json.dumps({"choices": [{"message": {"content": '{"x": 100, "flag": false}'}}]}).encode("utf-8")
+        return 200, {}, json.dumps({"choices": [{"message": {"content": "回答です"}}]}).encode("utf-8")
+
+    state.upstream_post_json = _fake_upstream  # type: ignore[method-assign]
+
+    # 1. Sibling rule reuse: 1 upstream extraction call evaluates rule_a + rule_b (subset inputs), skipping rule_c (extra key)
+    hits = [
+        {"doc_id": "rule_a", "kind": "rule", "score": 0.95, "rule": rule_a},
+        {"doc_id": "rule_c", "kind": "rule", "score": 0.50, "rule": rule_c},
+        {"doc_id": "rule_b", "kind": "rule", "score": 0.80, "rule": rule_b},
+    ]
+    res_list, st = state.extract_and_eval_rules([{"role": "user", "content": "x=100で計算して"}], hits)
+    assert st == "ok"
+    assert len(upstream_calls) == 1
+    assert [r["rule_id"] for r in res_list] == ["rule_a", "rule_b"]
+    assert res_list[0]["outputs"]["out_a"] == 100
+    assert res_list[1]["outputs"]["out_b"] == 200
+    assert res_list[1]["grounding"]["x"] == "user_literal"
+
+    # 2. HTTP endpoint emits x-kestrom-kb-gate on bypass
+    httpd, _thr, stop_ev = serve.start_server(state, port=0)
+    try:
+        port = httpd.server_address[1]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"model": "kestrom-kb", "messages": [{"role": "user", "content": "Pythonのソート方法は？"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        assert hdrs["x-kestrom-kb-band"] == "bypass"
+        assert "x-kestrom-kb-gate" in hdrs
+        float(hdrs["x-kestrom-kb-gate"])
+    finally:
+        stop_ev.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_verify_license_boundary_clean() -> None:
     verify_dir = Path(__file__).resolve().parents[1] / "verify"
     for p in verify_dir.rglob("*.py"):
