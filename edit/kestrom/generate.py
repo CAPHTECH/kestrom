@@ -323,9 +323,13 @@ def run(
                         + ("Limitations:\n" + "\n".join(limitations) + "\n" if limitations else "")
                         + "Summarize concisely using only the verified numbers and units above."
                     )
-                    sum_ids = kv._chat_messages_ids(tok, [{"role": "user", "content": prompt_str}], enable_thinking=False)
+                    skill = sidecar_runner.skill_text
+                    turns = [{"role": "system", "content": skill}] if skill else []
+                    sum_ids = kv._chat_messages_ids(
+                        tok, [*turns, {"role": "user", "content": prompt_str}], enable_thinking=False
+                    )
                     if len(sum_ids) <= 2:
-                        sum_ids = tok.encode(prompt_str, add_special_tokens=True)
+                        sum_ids = tok.encode((f"{skill}\n\n" if skill else "") + prompt_str, add_special_tokens=True)
                     if rules_file:
                         rules.start(model, sum_ids)
                     s_toks, s_finish, _, _ = decode(

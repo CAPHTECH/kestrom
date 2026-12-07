@@ -159,6 +159,12 @@ def test_readout_1tok_cap_caching_and_scores():
     assert r2["choice"] == "b"
     # Rubric cache registry tracks reuse across queries
     assert backend._cache_registry[r1["rubric_sha256"]]["hits"] == 1
+    # A skill is read before the rubric under its own cache; the rubric's hash does not change
+    r3 = backend.decide({**ok_req, "skill": "  How to read the requests.\n"})
+    assert calls[-1][0].startswith("How to read the requests.\n\nPick one") and not calls[0][0].startswith("How")
+    assert r3["rubric_sha256"] == r1["rubric_sha256"] and len(backend._cache_registry) == 2
+    with pytest.raises(ValueError, match="skill must be a string"):
+        backend.decide({**ok_req, "skill": ["x"]})
 
     # Hard cap K > 8 must raise ValueError
     too_many = {

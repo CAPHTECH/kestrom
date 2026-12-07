@@ -31,6 +31,8 @@ the decisions and the literal guard read. Keys:
                      one the process gave, a number with one of `units` only as the sources write it, and every date or time is in
                      the sources; else the process's fallback_text is written (it is not itself checked)
   decision           model, student_dir, probe_file, probe_layer: the backends the rubrics may use
+  skill_file         a UTF-8 text the model reads only once the gate has activated: before each Phase 1 readout rubric and as
+                     the system turn of the Phase 4 summary; recorded as skill_sha256 (never in a bypassed prompt's context)
 """
 from __future__ import annotations
 
@@ -355,6 +357,13 @@ class SubprocessSidecarAdapter(SidecarPlugin):
         self.literal_cfg = dict(config.get("literal_guard") or {})
         self.numeric_cfg = dict(config.get("numeric_guard") or {})
         self.host_state_file = config.get("host_state_file")
+        self.skill_text, self.skill_sha256 = None, None
+        if config.get("skill_file"):
+            skill_path = Path(config["skill_file"])
+            if not skill_path.is_absolute():
+                skill_path = self.base_dir / skill_path
+            raw = skill_path.read_bytes()
+            self.skill_text, self.skill_sha256 = raw.decode("utf-8"), kv.sha256_bytes(raw)
 
     def load_host_context(self) -> dict[str, Any]:
         """Load host-separated state from host_state_file (never from prompt data)."""
@@ -417,6 +426,7 @@ class SubprocessSidecarAdapter(SidecarPlugin):
                     **spec,
                     "input_text": text,
                     "context": {"resolved": dict(resolved), "data": prompt_entry.get("data")},
+                    "skill": self.skill_text,
                 }
             )
             traces[rid] = res
@@ -604,6 +614,8 @@ class SidecarRunner:
     ) -> None:
         self.plugin = plugin
         self.decision_router = decision_router
+        self.skill_text = getattr(plugin, "skill_text", None)
+        self.skill_sha256 = getattr(plugin, "skill_sha256", None)
         self.numeric_guard_cfg = dict(numeric_guard_cfg or {})
         self.host_context_loader = host_context_loader
 
@@ -693,6 +705,7 @@ class SidecarRunner:
                 "numeric_guard": None,
                 "fallback_used": True,
                 "sidecar_result": None,
+                "skill_sha256": self.skill_sha256,
             }
             return {"activated": True, "events": [0], "text": msg, "sidecar": sidecar_obj}
 
@@ -748,5 +761,6 @@ class SidecarRunner:
             "numeric_guard": guard_res,
             "fallback_used": fallback_used,
             "sidecar_result": exec_res,
+            "skill_sha256": self.skill_sha256,
         }
         return {"activated": True, "events": [0], "text": final_text, "sidecar": sidecar_obj}
