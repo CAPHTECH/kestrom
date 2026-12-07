@@ -1267,6 +1267,121 @@ def test_serve_gate_header_and_validation(tmp_path: Path) -> None:
         httpd.server_close()
 
 
+def test_serve_sidecar_exec_numeric_guard_stream_and_bypass(tmp_path: Path) -> None:
+    import sys
+
+    from kestrom import sidecar
+
+    worker_py = tmp_path / "tax_worker.py"
+    worker_py.write_text(
+        "import json, sys\n"
+        "_req = json.loads(sys.stdin.readline())\n"
+        "sys.stdout.write(json.dumps({\n"
+        "  'status': 'ok',\n"
+        "  'headline': 'Tax Result',\n"
+        "  'facts': ['Tax is 128646 JPY.'],\n"
+        "  'allowed_numbers': [128646],\n"
+        "  'fallback_text': 'Verified: 128646 JPY.',\n"
+        "  'summarize': True,\n"
+        "}) + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    cfg = {
+        "schema": sidecar.CONFIG_SCHEMA,
+        "sidecar_id": "tax-calc-sidecar",
+        "command": [sys.executable, str(worker_py)],
+        "protocol": "json_stdio",
+        "gate": {
+            "mode": "rules",
+            "activate_choice": "activate",
+            "rubric": {
+                "rubric_id": "phase0",
+                "rubric": "Activate sidecar only for explicit calculation prompts",
+                "options": [
+                    {"id": "activate", "desc": "Calc", "patterns": [r"計算"]},
+                    {"id": "bypass", "desc": "Other", "aliases": []},
+                ],
+                "abstention_ids": ["bypass"],
+            },
+        },
+        "numeric_guard": {"units": ["JPY"]},
+    }
+    cfg_path = tmp_path / "sidecar_srv.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    # Unsupported probe/local-model configs are rejected eagerly
+    bad_probe_cfg = tmp_path / "bad_probe.json"
+    bad_probe_cfg.write_text(json.dumps({**cfg, "gate": {"mode": "probe", "probe_file": "p.npz", "rubric": cfg["gate"]["rubric"]}}), encoding="utf-8")
+    kb_dir = tmp_path / "kb_sc"
+    _write_sample_kb(kb_dir)
+    with pytest.raises(ValueError):
+        serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, sidecar_config=bad_probe_cfg)
+    bad_dec_cfg = tmp_path / "bad_dec.json"
+    bad_dec_cfg.write_text(json.dumps({**cfg, "decision": {"model": "/tmp/model"}}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, sidecar_config=bad_dec_cfg)
+
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, enable_calc=False, sidecar_config=cfg_path)
+    upstream_reply = ["The verified tax is 128646 JPY."]
+
+    def _fake_upstream(_path: str, payload: dict):
+        content = upstream_reply[0]
+        if any("リモートワーク" in str(m.get("content", "")) for m in payload.get("messages", [])):
+            content = "通常社員は週4日です。"
+        return 200, {}, json.dumps({"choices": [{"message": {"content": content}}]}, ensure_ascii=False).encode("utf-8")
+
+    state.upstream_post_json = _fake_upstream  # type: ignore[method-assign]
+
+    httpd, _thr, stop_ev = serve.start_server(state, port=0)
+    try:
+        port = httpd.server_address[1]
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+
+        def _post(body: dict) -> tuple[dict[str, str], bytes]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+        # 1. Non-matching prompt bypasses sidecar and runs KB path
+        hdrs1, raw1 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "リモートワークの上限は？"}]})
+        assert "x-kestrom-sidecar" not in hdrs1
+        assert hdrs1["x-kestrom-kb-band"] != "sidecar"
+        assert "週4日" in json.loads(raw1.decode("utf-8"))["choices"][0]["message"]["content"]
+
+        # 2. Matching prompt + faithful summary passes numeric guard
+        hdrs2, raw2 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "税額を計算して"}]})
+        assert hdrs2["x-kestrom-kb-band"] == "sidecar"
+        assert hdrs2["x-kestrom-sidecar"] == "ok"
+        assert hdrs2["x-kestrom-sidecar-guard"] == "pass"
+        assert json.loads(raw2.decode("utf-8"))["choices"][0]["message"]["content"] == "The verified tax is 128646 JPY."
+
+        # 3. Matching prompt + hallucinated number triggers numeric guard fallback
+        upstream_reply[0] = "Tax is 999999 JPY."
+        hdrs3, raw3 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "税額を計算して"}]})
+        assert hdrs3["x-kestrom-kb-band"] == "sidecar"
+        assert hdrs3["x-kestrom-sidecar-guard"] == "fallback"
+        assert json.loads(raw3.decode("utf-8"))["choices"][0]["message"]["content"] == "Verified: 128646 JPY."
+
+        # 4. Streaming (stream=True) emits verified fallback SSE without hallucinated numbers
+        hdrs4, raw4 = _post({"model": "kestrom-kb", "stream": True, "messages": [{"role": "user", "content": "税額を計算して"}]})
+        sse_txt = raw4.decode("utf-8")
+        assert hdrs4["content-type"].startswith("text/event-stream")
+        assert hdrs4["x-kestrom-sidecar-guard"] == "fallback"
+        assert "Verified: 128646 JPY." in sse_txt
+        assert "999999" not in sse_txt
+        assert "data: [DONE]" in sse_txt
+    finally:
+        stop_ev.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_verify_license_boundary_clean() -> None:
     verify_dir = Path(__file__).resolve().parents[1] / "verify"
     for p in verify_dir.rglob("*.py"):

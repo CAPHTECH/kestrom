@@ -40,11 +40,19 @@ Use `--upstream-model` to rewrite the outgoing `model` field, `--no-chat-templat
 Endpoints:
 - `GET /health`
 - `GET /v1/models`
-- `POST /v1/chat/completions` (`stream: true` and `false`; response headers include `x-kestrom-kb-band`, `x-kestrom-kb-docs` (URL percent-encoded), `x-kestrom-kb-calc`, and optional `x-kestrom-kb-gate` when `--gate` is enabled)
+- `POST /v1/chat/completions` (`stream: true` and `false`; response headers include `x-kestrom-kb-band`, `x-kestrom-kb-docs` (URL percent-encoded), `x-kestrom-kb-calc`, optional `x-kestrom-kb-gate` when `--gate` is enabled, and `x-kestrom-sidecar` / `x-kestrom-sidecar-guard` when `--sidecar` activates)
 - With `--enable-kb-api` only (disabled/`404` by default):
   - `GET /kb/status`
   - `POST /kb/query` (`{"question": "...", "as_of": "YYYY-MM-DD"}`)
   - `POST /kb/reindex`
+
+## External Computation via `--sidecar CONFIG.json`
+
+Use `--sidecar CONFIG.json` to delegate structured deterministic calculations (such as multi-scenario comparisons or external runtime engines) to a trusted `kestrom.sidecar.config.v1` subprocess/plugin using the `kestrom.sidecar.exec.request.v1` / `response.v1` contract ([sidecar-exec.md](sidecar-exec.md)):
+
+- Recommended role split: run `kestrom serve --no-calc --sidecar CONFIG.json` so `kestrom kb` handles document/table/revision grounding while the external sidecar handles complex calculations.
+- CPU/HTTP-only backend subset: `kestrom serve --sidecar` supports `always`, `rules`, and `encoder_student` decision backends (`probe`, `readout_1tok`, and `two_stage_readout`, which require local model hidden states/logits, are rejected eagerly at startup).
+- Numeric fidelity guard & SSE: when activated, `kestrom serve` checks the upstream LLM summary against `allowed_numbers` / `numeric_guard`, falling back to `fallback_text` on unverified numbers (buffered SSE emits verified chunks on `stream: true`; non-activated queries continue through the normal KB / passthrough stream). Response headers expose `x-kestrom-kb-band: sidecar`, `x-kestrom-sidecar`, and `x-kestrom-sidecar-guard` (`pass` / `fallback` / `none`).
 
 ## Guarantees and Boundaries
 
