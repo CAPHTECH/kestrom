@@ -1933,6 +1933,7 @@ def train_gate(
         g_w = Xn.T @ diff
         g_b = float(diff.sum())
         w *= 1.0 - float(lr) * float(l2)
+        b *= 1.0 - float(lr) * float(l2)
         m_w = beta1 * m_w + (1.0 - beta1) * g_w
         v_w = beta2 * v_w + (1.0 - beta2) * (g_w * g_w)
         m_b = beta1 * m_b + (1.0 - beta1) * g_b
