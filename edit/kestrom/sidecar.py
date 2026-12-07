@@ -56,7 +56,7 @@ DEFAULT_OP_MAP: tuple[tuple[str, str], ...] = (
     (r">|を?超え(?:る)?|より大きい|より高い|greater\s+than|above", "gt"),
 )
 
-_NUM = r"(?<![A-Za-z0-9_.,])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d,])"  # a whole number: `1,500` is 1500, never 500
+_NUM = r"(?<![A-Za-z0-9_.,])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|,\d)"  # a whole number: `1,500` is 1500, never 500; `5, 6` is 5
 _LOOSE_NUM = r"(?<![A-Za-z0-9_.,])[+-]?\d[\d,]*(?:\.\d+)?"
 _DATE_TIME = r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?|(?<![\d:])\d{1,2}:\d{2}(?::\d{2})?Z?(?![\d:])"
 _HEX_ID = r"\b(?=[0-9a-f]*[a-f])[0-9a-f]{12,}\b"  # a hash or an id: it holds a letter, so a long decimal number is still checked
@@ -195,7 +195,8 @@ def verify_numeric_fidelity(
     """Check every number written in `text` (NFKC) against the authorized ones. A number passes when it is an authorized
     number rounded to the decimals it is written with; with `units`, a number written with one of them passes only when the
     same number with the same unit is written in `allowed_texts`. A date or a time passes only when `allowed_texts` holds
-    it; a number word (`twelve`, `三十`) never passes. Hashes and ids (hex holding a letter) and `ignore_patterns` are left out."""
+    it; a number word (`twelve`, `三十`) never passes, nor do digits not read as a number (`5,6`, `x7`). Hashes and ids (hex
+    holding a letter) and `ignore_patterns` are left out."""
     norm = decision.normalize_text(text)
     sources = [decision.normalize_text(t) for t in allowed_texts]
     unverified: list[str] = []
@@ -225,6 +226,7 @@ def verify_numeric_fidelity(
         ok = _rounds_to(value, literal, allowed_pairs.get(u.group("unit"), []) if u else allowed)
         if not ok:
             unverified.append(literal + (u.group("unit") if u else ""))
+    unverified += re.findall(r"\d+", re.sub(_NUM, " ", cleaned))  # digits no number reading covers (`5,6`, `x7`)
 
     forbidden_matches: list[str] = []
     for fpat in forbidden_patterns:

@@ -91,6 +91,11 @@ def test_verify_numeric_fidelity_allows_authorized_and_catches_hallucinations():
     assert sidecar.verify_numeric_fidelity("mean 12.35 kW, about 12", [12.3457])["passed"] is True
     assert sidecar.verify_numeric_fidelity("mean 42.009 kW", [42.0])["passed"] is False
     assert sidecar.verify_numeric_fidelity("total 1,234 kWh", [1234.0])["passed"] is True
+    # A number before a comma is checked; digits no number reading covers are not left out
+    listed = sidecar.verify_numeric_fidelity("outside 5, inside 67, unknown 0", [5, 67, 0])
+    assert listed["passed"] is True and listed["checked_numeric_tokens"] == 3
+    assert sidecar.verify_numeric_fidelity("outside 16, inside 67", [5, 67])["unverified_tokens"] == ["16"]
+    assert sidecar.verify_numeric_fidelity("hours 5,6 and x7", [5, 6])["unverified_tokens"] == ["5", "6", "7"]  # `5,6` may be 5.6
     # With units, a number passes only with the unit the sources give it
     units = ("kW", "MW")
     assert sidecar.verify_numeric_fidelity("peak 20.0 kW", [20.0], allowed_texts=["peak 20.0 kW"], units=units)["passed"] is True
