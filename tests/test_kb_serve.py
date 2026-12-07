@@ -1151,6 +1151,24 @@ def test_train_gate_npz_2stage_bypass_and_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         kb.query_kb(db_path, "給与支給日は？", gate=gate_npz, embed_model="other-model", embedder=emb)
 
+    # Class-balanced weights keep threshold=0.5 calibrated even on 10:2 imbalanced training data
+    imb_examples = [{"question": f"給与支給日テスト{i}", "label": 1} for i in range(10)] + [
+        {"question": "明日の天気は？", "label": 0},
+        {"question": "Pythonでソートする方法", "label": 0},
+    ]
+    imb_npz = tmp_path / "imb_gate.npz"
+    # Build fresh index containing salary_doc (deleted above) to test both out/in behavior
+    kb_imb = tmp_path / "kb_imb"
+    (kb_imb / "docs").mkdir(parents=True)
+    (kb_imb / "docs" / "salary.md").write_text("---\nid: salary_doc\ntitle: 給与規定\n---\n給与支給日は毎月25日です。\n", encoding="utf-8")
+    db_imb = tmp_path / "imb.sqlite"
+    kb.build_index(kb_imb, db_imb, use_dense=True, embedder=emb)
+    kb.train_gate(db_imb, imb_examples, out_path=imb_npz, embedder=emb, threshold=0.5)
+    rer_imb = _LowReranker()
+    res_imb_out = kb.query_kb(db_imb, "明日の天気は晴れですか？", gate=imb_npz, embedder=emb, reranker=rer_imb)
+    assert res_imb_out["band"] == "bypass"
+    assert rer_imb.calls == 0
+
 
 def test_serve_gate_header_and_sibling_rule_reuse(tmp_path: Path) -> None:
     import numpy as np

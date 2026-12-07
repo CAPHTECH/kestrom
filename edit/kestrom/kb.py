@@ -1925,11 +1925,11 @@ def train_gate(
     m_b = 0.0
     v_b = 0.0
     beta1, beta2, eps = 0.9, 0.999, 1e-8
-    n_samples = float(len(y_arr))
+    sample_w = np.where(y_arr == 1.0, 0.5 / float(n_pos), 0.5 / float(n_neg))
     for step in range(1, max(1, int(steps)) + 1):
         logits = np.clip(Xn @ w + b, -40.0, 40.0)
         p = 1.0 / (1.0 + np.exp(-logits))
-        diff = (p - y_arr) / n_samples
+        diff = (p - y_arr) * sample_w
         g_w = Xn.T @ diff
         g_b = float(diff.sum())
         w *= 1.0 - float(lr) * float(l2)
