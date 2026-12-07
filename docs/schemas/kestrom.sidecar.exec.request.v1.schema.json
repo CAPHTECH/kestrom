@@ -25,7 +25,7 @@
   "$defs": {
     "decisions": {
       "type": "object",
-      "description": "rubric_id -> the chosen option id, for each Phase 1 rubric that ran (never an abstention id)",
+      "description": "rubric_id -> the chosen option id, for each Phase 1 rubric that ran and is forwarded (never an abstention id; a rubric with forward: false is left out)",
       "additionalProperties": {"type": "string"}
     },
     "conditions": {
