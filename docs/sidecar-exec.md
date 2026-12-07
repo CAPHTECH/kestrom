@@ -11,7 +11,7 @@ Kestrom writes one JSON line to the process's stdin. The schema is [schemas/kest
 | Key | Value |
 |---|---|
 | `schema` | `"kestrom.sidecar.exec.request.v1"` |
-| `decisions` | `{rubric_id: option id}` for each Phase 1 rubric that ran, never an abstention id |
+| `decisions` | `{rubric_id: option id}` for each Phase 1 rubric that ran, never an abstention id. A rubric with `forward: false` is left out: it still runs, stops the prompt on an abstention and is recorded in `decision_traces` |
 | `conditions` | The literal guard's conditions in the order the prompt writes them, each `{variable, op, value, quantity, unit}`. `op` is `le`, `ge`, `lt`, `gt` or a code of the config's `op_map`. `[]` without `literal_guard` |
 | `questions` | `{decisions, conditions, input_text}`. The same two values, and the prompt's own text (`text`, `prompt` or `data.text`) |
 | `host_state` | The JSON of the config's `host_state_file`, read by Kestrom, never taken from the prompt. `null` without one |
