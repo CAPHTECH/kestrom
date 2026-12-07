@@ -1546,6 +1546,103 @@ def test_serve_sidecar_edge_cases_and_exceptions(tmp_path: Path) -> None:
         httpd.server_close()
 
 
+def test_serve_sidecar_concurrency_single_activate_and_large_gate_rubric(tmp_path: Path) -> None:
+    import sys
+    import time
+
+    from kestrom import sidecar
+
+    kb_dir = tmp_path / "kb_conc"
+    _write_sample_kb(kb_dir)
+
+    worker_py = tmp_path / "slow_worker.py"
+    worker_py.write_text(
+        "import json, sys, time\n"
+        "_req = json.loads(sys.stdin.readline())\n"
+        "time.sleep(0.6)\n"
+        "sys.stdout.write(json.dumps({'status': 'ok', 'facts': ['Slow: 100 JPY.'], 'allowed_numbers': [100], 'fallback_text': 'Slow 100 JPY.', 'summarize': False}) + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    # gate.rubric with 10 options (no explicit backend_policy, no student_dir) is allowed because gate runs rules
+    gate_opts = [{"id": f"g{i}", "desc": f"opt {i}", "patterns": [r"計算"] if i == 0 else [rf"pat{i}"]} for i in range(9)] + [
+        {"id": "bypass", "desc": "bypass", "aliases": []}
+    ]
+    cfg = {
+        "schema": sidecar.CONFIG_SCHEMA,
+        "sidecar_id": "conc-sidecar",
+        "command": [sys.executable, str(worker_py)],
+        "protocol": "json_stdio",
+        "gate": {
+            "mode": "rules",
+            "activate_choice": "g0",
+            "rubric": {
+                "rubric_id": "phase0_many",
+                "rubric": "10-option rules gate",
+                "options": gate_opts,
+                "abstention_ids": ["bypass"],
+            },
+        },
+    }
+    cfg_path = tmp_path / "conc_cfg.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, enable_calc=False, sidecar_config=cfg_path)
+
+    def _fake_upstream(_path: str, _payload: dict):
+        return 200, {}, json.dumps({"choices": [{"message": {"content": "週4日です"}}]}, ensure_ascii=False).encode("utf-8")
+
+    state.upstream_post_json = _fake_upstream  # type: ignore[method-assign]
+
+    act_calls = 0
+    orig_activate = state.sidecar_runner.should_activate
+
+    def _counted_activate(entry):
+        nonlocal act_calls
+        act_calls += 1
+        return orig_activate(entry)
+
+    state.sidecar_runner.should_activate = _counted_activate  # type: ignore[method-assign]
+
+    httpd, _thr, stop_ev = serve.start_server(state, port=0)
+    try:
+        port = httpd.server_address[1]
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+
+        def _post(body: dict) -> tuple[int, dict[str, str]]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}
+
+        slow_res: dict[str, int] = {}
+
+        def _run_slow() -> None:
+            st, _ = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "計算して"}]})
+            slow_res["status"] = st
+
+        t = threading.Thread(target=_run_slow)
+        t.start()
+        time.sleep(0.1)
+        t0 = time.perf_counter()
+        st_kb, h_kb = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "リモートワークの上限は？"}]})
+        kb_elapsed = time.perf_counter() - t0
+        t.join(timeout=10)
+
+        assert st_kb == 200 and h_kb["x-kestrom-kb-band"] != "sidecar"
+        assert slow_res.get("status") == 200
+        assert kb_elapsed < 0.45  # slow sidecar (0.6s) did NOT block concurrent KB query
+        assert act_calls == 2  # exactly once for sidecar request + once for KB request (not doubled)
+    finally:
+        stop_ev.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_verify_license_boundary_clean() -> None:
     verify_dir = Path(__file__).resolve().parents[1] / "verify"
     for p in verify_dir.rglob("*.py"):

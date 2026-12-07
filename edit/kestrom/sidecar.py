@@ -684,9 +684,13 @@ class SidecarRunner:
         *,
         generate_summary_fn: Callable[[str, list[str], list[str]], str] | None = None,
         host_context: dict[str, Any] | None = None,
+        prechecked_gate: tuple[bool, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run Phase 0..4 deterministically without leaking prompt data into host_state."""
-        active, gate_trace = self.should_activate(prompt_entry)
+        if prechecked_gate is not None:
+            active, gate_trace = prechecked_gate
+        else:
+            active, gate_trace = self.should_activate(prompt_entry)
         if not active:
             return {"activated": False, "events": [], "text": None, "sidecar": None, "gate_trace": gate_trace}
 

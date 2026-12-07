@@ -303,13 +303,16 @@ def _load_http_sidecar(config_path: str | Path) -> sidecar.SidecarRunner:
     if isinstance(dec_cfg, dict) and (dec_cfg.get("probe_file") or dec_cfg.get("model")):
         raise ValueError("kestrom serve --sidecar supports CPU/HTTP-only backends (rules, encoder_student); decision.probe_file/model are unsupported")
     has_student = bool(isinstance(dec_cfg, dict) and dec_cfg.get("student_dir"))
-    rubric_specs: list[Any] = list(cfg.get("rubrics") or []) + list(cfg.get("post_rubrics") or [])
+    checked_specs: list[tuple[Any, str]] = [
+        (spec, (spec.get("backend_policy") or "auto") if isinstance(spec, dict) else "auto")
+        for spec in (list(cfg.get("rubrics") or []) + list(cfg.get("post_rubrics") or []))
+    ]
     if isinstance(gate_cfg, dict) and isinstance(gate_cfg.get("rubric"), dict):
-        rubric_specs.append(gate_cfg["rubric"])
-    for spec in rubric_specs:
+        gr = gate_cfg["rubric"]
+        checked_specs.append((gr, gr.get("backend_policy") or "rules"))
+    for spec, pol in checked_specs:
         if not isinstance(spec, dict):
             continue
-        pol = spec.get("backend_policy") or "auto"
         if pol in ("probe", "readout_1tok", "two_stage_readout"):
             raise ValueError(
                 f"kestrom serve --sidecar supports CPU/HTTP-only backends (rules, encoder_student); backend_policy={pol!r} is unsupported"
@@ -321,7 +324,18 @@ def _load_http_sidecar(config_path: str | Path) -> sidecar.SidecarRunner:
                 f"rubric {spec.get('rubric_id')!r} has {len(spec['options'])} options (> {sidecar.decision.MAX_READOUT_OPTIONS}) "
                 "and requires decision.student_dir under kestrom serve --sidecar"
             )
-    return sidecar.SidecarRunner.from_config(p)
+    runner = sidecar.SidecarRunner.from_config(p)
+    sb = runner.decision_router.student_backend
+    if sb is not None:
+        sb_lock = threading.Lock()
+        orig_run_torch = sb._run_torch
+
+        def _locked_run_torch(*args: Any, **kwargs: Any) -> Any:
+            with sb_lock:
+                return orig_run_torch(*args, **kwargs)
+
+        sb._run_torch = _locked_run_torch  # type: ignore[method-assign]
+    return runner
 
 
 class GatewayState:
@@ -383,7 +397,6 @@ class GatewayState:
         self.max_body_bytes = max_body_bytes
         self.timeout = timeout
         self.lock = threading.RLock()
-        self._sidecar_lock = threading.Lock()
         self.last_watch_error: str | None = None
 
         self.embedder = embedder if embedder is not None else (kb.Embedder(embed_model) if self.use_dense and embed_model else None)
@@ -516,37 +529,40 @@ class GatewayState:
             return _THINK_RE.sub("", txt).strip()
 
         entry = {"text": latest_user_text}
-        with self._sidecar_lock:
-            try:
-                active, _gate_trace = self.sidecar_runner.should_activate(entry)
-            except Exception as e:
-                print(
-                    f"[kestrom serve --sidecar] activation error (falling back to KB): {type(e).__name__}: {e}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return None
-            if not active:
-                return None
-            try:
-                res = self.sidecar_runner.run(entry, generate_summary_fn=generate_summary_fn)
-            except Exception as e:
-                print(
-                    f"[kestrom serve --sidecar] execution error: {type(e).__name__}: {e}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return {
-                    "activated": True,
-                    "http_error": True,
-                    "error": "sidecar execution failed",
-                    "sidecar": {
-                        "status": "error",
-                        "phase_reached": 1,
-                        "numeric_guard_passed": None,
-                        "fallback_used": False,
-                    },
-                }
+        try:
+            active, gate_trace = self.sidecar_runner.should_activate(entry)
+        except Exception as e:
+            print(
+                f"[kestrom serve --sidecar] activation error (falling back to KB): {type(e).__name__}: {e}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        if not active:
+            return None
+        try:
+            res = self.sidecar_runner.run(
+                entry,
+                generate_summary_fn=generate_summary_fn,
+                prechecked_gate=(active, gate_trace),
+            )
+        except Exception as e:
+            print(
+                f"[kestrom serve --sidecar] execution error: {type(e).__name__}: {e}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return {
+                "activated": True,
+                "http_error": True,
+                "error": "sidecar execution failed",
+                "sidecar": {
+                    "status": "error",
+                    "phase_reached": 1,
+                    "numeric_guard_passed": None,
+                    "fallback_used": False,
+                },
+            }
         return res if res.get("activated") else None
 
     def extract_and_eval_rules(
