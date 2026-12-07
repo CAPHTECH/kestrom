@@ -302,13 +302,24 @@ def _load_http_sidecar(config_path: str | Path) -> sidecar.SidecarRunner:
     dec_cfg = cfg.get("decision") or {}
     if isinstance(dec_cfg, dict) and (dec_cfg.get("probe_file") or dec_cfg.get("model")):
         raise ValueError("kestrom serve --sidecar supports CPU/HTTP-only backends (rules, encoder_student); decision.probe_file/model are unsupported")
+    has_student = bool(isinstance(dec_cfg, dict) and dec_cfg.get("student_dir"))
     rubric_specs: list[Any] = list(cfg.get("rubrics") or []) + list(cfg.get("post_rubrics") or [])
     if isinstance(gate_cfg, dict) and isinstance(gate_cfg.get("rubric"), dict):
         rubric_specs.append(gate_cfg["rubric"])
     for spec in rubric_specs:
-        if isinstance(spec, dict) and spec.get("backend_policy") in ("probe", "readout_1tok", "two_stage_readout"):
+        if not isinstance(spec, dict):
+            continue
+        pol = spec.get("backend_policy") or "auto"
+        if pol in ("probe", "readout_1tok", "two_stage_readout"):
             raise ValueError(
-                f"kestrom serve --sidecar supports CPU/HTTP-only backends (rules, encoder_student); backend_policy={spec.get('backend_policy')!r} is unsupported"
+                f"kestrom serve --sidecar supports CPU/HTTP-only backends (rules, encoder_student); backend_policy={pol!r} is unsupported"
+            )
+        if pol == "encoder_student" and not has_student:
+            raise ValueError("kestrom serve --sidecar requires decision.student_dir when backend_policy='encoder_student'")
+        if pol == "auto" and isinstance(spec.get("options"), list) and len(spec["options"]) > sidecar.decision.MAX_READOUT_OPTIONS and not has_student:
+            raise ValueError(
+                f"rubric {spec.get('rubric_id')!r} has {len(spec['options'])} options (> {sidecar.decision.MAX_READOUT_OPTIONS}) "
+                "and requires decision.student_dir under kestrom serve --sidecar"
             )
     return sidecar.SidecarRunner.from_config(p)
 
@@ -372,6 +383,7 @@ class GatewayState:
         self.max_body_bytes = max_body_bytes
         self.timeout = timeout
         self.lock = threading.RLock()
+        self._sidecar_lock = threading.Lock()
         self.last_watch_error: str | None = None
 
         self.embedder = embedder if embedder is not None else (kb.Embedder(embed_model) if self.use_dense and embed_model else None)
@@ -443,6 +455,40 @@ class GatewayState:
         )
         return urllib.request.urlopen(req, timeout=self.timeout)
 
+    def _post_upstream_text(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        upstream_model: str | None = None,
+        max_tokens: int = 512,
+        allow_reasoning_fallback: bool = False,
+    ) -> str | None:
+        req_payload: dict[str, Any] = {
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if self.use_chat_template_kwargs:
+            req_payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if self.upstream_model or upstream_model:
+            req_payload["model"] = self.upstream_model or upstream_model
+        try:
+            status, _hdrs, raw = self.upstream_post_json("/v1/chat/completions", req_payload)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return None
+        if status >= 400:
+            return None
+        try:
+            resp_obj = json.loads(raw.decode("utf-8"))
+            msg_obj = resp_obj["choices"][0]["message"]
+            content = msg_obj.get("content")
+            if not content and allow_reasoning_fallback:
+                content = msg_obj.get("reasoning_content")
+            return str(content or "")
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+            return None
+
     def run_sidecar(self, latest_user_text: str, *, upstream_model: str | None = None) -> dict[str, Any] | None:
         if self.sidecar_runner is None or not latest_user_text.strip():
             return None
@@ -464,31 +510,43 @@ class GatewayState:
                     ),
                 }
             )
-            req_payload: dict[str, Any] = {
-                "messages": msgs,
-                "temperature": 0.0,
-                "max_tokens": 512,
-                "stream": False,
-            }
-            if self.use_chat_template_kwargs:
-                req_payload["chat_template_kwargs"] = {"enable_thinking": False}
-            if self.upstream_model or upstream_model:
-                req_payload["model"] = self.upstream_model or upstream_model
-            try:
-                status, _hdrs, raw = self.upstream_post_json("/v1/chat/completions", req_payload)
-            except (urllib.error.URLError, TimeoutError, OSError):
+            txt = self._post_upstream_text(msgs, upstream_model=upstream_model, allow_reasoning_fallback=False)
+            if txt is None:
                 return ""
-            if status >= 400:
-                return ""
-            try:
-                resp_obj = json.loads(raw.decode("utf-8"))
-                msg_obj = resp_obj["choices"][0]["message"]
-                content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
-            except (KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
-                return ""
-            return _THINK_RE.sub("", str(content)).strip()
+            return _THINK_RE.sub("", txt).strip()
 
-        res = self.sidecar_runner.run({"text": latest_user_text}, generate_summary_fn=generate_summary_fn)
+        entry = {"text": latest_user_text}
+        with self._sidecar_lock:
+            try:
+                active, _gate_trace = self.sidecar_runner.should_activate(entry)
+            except Exception as e:
+                print(
+                    f"[kestrom serve --sidecar] activation error (falling back to KB): {type(e).__name__}: {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return None
+            if not active:
+                return None
+            try:
+                res = self.sidecar_runner.run(entry, generate_summary_fn=generate_summary_fn)
+            except Exception as e:
+                print(
+                    f"[kestrom serve --sidecar] execution error: {type(e).__name__}: {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return {
+                    "activated": True,
+                    "http_error": True,
+                    "error": "sidecar execution failed",
+                    "sidecar": {
+                        "status": "error",
+                        "phase_reached": 1,
+                        "numeric_guard_passed": None,
+                        "fallback_used": False,
+                    },
+                }
         return res if res.get("activated") else None
 
     def extract_and_eval_rules(
@@ -529,32 +587,15 @@ class GatewayState:
                 f"User messages:\n{user_only_text}\n\n"
                 "JSON:"
             )
-            req_payload: dict[str, Any] = {
-                "messages": [{"role": "user", "content": extract_prompt}],
-                "temperature": 0.0,
-                "max_tokens": 512,
-                "stream": False,
-            }
-            if self.use_chat_template_kwargs:
-                req_payload["chat_template_kwargs"] = {"enable_thinking": False}
-            if self.upstream_model or upstream_model:
-                req_payload["model"] = self.upstream_model or upstream_model
-            try:
-                status, _hdrs, raw = self.upstream_post_json("/v1/chat/completions", req_payload)
-            except (urllib.error.URLError, TimeoutError, OSError):
+            content = self._post_upstream_text(
+                [{"role": "user", "content": extract_prompt}],
+                upstream_model=upstream_model,
+                allow_reasoning_fallback=True,
+            )
+            if content is None:
                 _update_status("extract_failed")
                 continue
-            if status >= 400:
-                _update_status("extract_failed")
-                continue
-            try:
-                resp_obj = json.loads(raw.decode("utf-8"))
-                msg_obj = resp_obj["choices"][0]["message"]
-                content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
-            except (KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
-                _update_status("extract_failed")
-                continue
-            extracted = _extract_first_json_obj(str(content))
+            extracted = _extract_first_json_obj(content)
             if extracted is None:
                 _update_status("extract_failed")
                 continue
@@ -727,20 +768,29 @@ def _make_handler(state: GatewayState) -> type[http.server.BaseHTTPRequestHandle
             sc_res = state.run_sidecar(latest_user, upstream_model=payload.get("model"))
             if sc_res is not None:
                 sc_meta = sc_res.get("sidecar") or {}
+                sc_status = str(sc_meta.get("status") or "ok")
+                phase_reached = sc_meta.get("phase_reached")
+                sc_result = sc_meta.get("sidecar_result") if isinstance(sc_meta.get("sidecar_result"), dict) else {}
                 final_text = str(sc_res.get("text") or "")
-                guard_hdr = (
-                    "fallback"
-                    if sc_meta.get("fallback_used")
-                    else ("pass" if sc_meta.get("numeric_guard_passed") else "none")
-                )
+                if sc_res.get("http_error") or phase_reached == 1 or sc_status == "error" or sc_result.get("summarize") is False:
+                    guard_hdr = "none"
+                elif sc_meta.get("fallback_used"):
+                    guard_hdr = "fallback"
+                elif sc_meta.get("numeric_guard_passed"):
+                    guard_hdr = "pass"
+                else:
+                    guard_hdr = "none"
                 sc_headers = {
                     "x-kestrom-kb-band": "sidecar",
                     "x-kestrom-kb-docs": "",
                     "x-kestrom-kb-score": "0.0000",
                     "x-kestrom-kb-calc": "sidecar",
-                    "x-kestrom-sidecar": str(sc_meta.get("status") or "ok"),
+                    "x-kestrom-sidecar": sc_status,
                     "x-kestrom-sidecar-guard": guard_hdr,
                 }
+                if sc_res.get("http_error"):
+                    self._send_json(502, {"error": str(sc_res.get("error") or "sidecar execution failed")}, extra_headers=sc_headers)
+                    return
                 cid = f"chatcmpl-{uuid.uuid4().hex}"
                 created = int(time.time())
                 if payload.get("stream"):

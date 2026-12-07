@@ -1376,6 +1376,170 @@ def test_serve_sidecar_exec_numeric_guard_stream_and_bypass(tmp_path: Path) -> N
         assert "Verified: 128646 JPY." in sse_txt
         assert "999999" not in sse_txt
         assert "data: [DONE]" in sse_txt
+
+        # 5. Streaming (stream=True) with faithful summary emits guard=pass SSE
+        upstream_reply[0] = "The verified tax is 128646 JPY."
+        hdrs5, raw5 = _post({"model": "kestrom-kb", "stream": True, "messages": [{"role": "user", "content": "税額を計算して"}]})
+        assert hdrs5["x-kestrom-sidecar-guard"] == "pass"
+        assert "The verified tax is 128646 JPY." in raw5.decode("utf-8")
+    finally:
+        stop_ev.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_serve_sidecar_edge_cases_and_exceptions(tmp_path: Path) -> None:
+    import sys
+
+    from kestrom import sidecar
+
+    kb_dir = tmp_path / "kb_edge"
+    _write_sample_kb(kb_dir)
+
+    host_state = tmp_path / "host_state.json"
+    host_state.write_text('{"state_id": "hs-1", "rate": 21}', encoding="utf-8")
+    skill_file = tmp_path / "skill.txt"
+    skill_file.write_text("SIDECAR_SKILL_SYSTEM_RULE", encoding="utf-8")
+
+    worker_py = tmp_path / "edge_worker.py"
+    worker_py.write_text(
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.readline())\n"
+        "txt = (req.get('questions') or {}).get('input_text', '')\n"
+        "if 'エラー' in txt:\n"
+        "    sys.stdout.write(json.dumps({'status': 'error', 'error': 'engine refused'}) + '\\n')\n"
+        "elif '要約なし' in txt:\n"
+        "    sys.stdout.write(json.dumps({'status': 'ok', 'facts': ['Fixed: 500 JPY.'], 'allowed_numbers': [500], 'fallback_text': 'Fixed: 500 JPY.', 'summarize': False}) + '\\n')\n"
+        "else:\n"
+        "    sys.stdout.write(json.dumps({'status': 'ok', 'headline': 'H', 'facts': ['Amount is 777 JPY.'], 'allowed_numbers': [777], 'fallback_text': 'Fallback 777 JPY.', 'summarize': True}) + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    cfg = {
+        "schema": sidecar.CONFIG_SCHEMA,
+        "sidecar_id": "edge-sidecar",
+        "command": [sys.executable, str(worker_py)],
+        "protocol": "json_stdio",
+        "host_state_file": str(host_state),
+        "skill_file": str(skill_file),
+        "gate": {
+            "mode": "rules",
+            "activate_choice": "activate",
+            "rubric": {
+                "rubric_id": "phase0",
+                "rubric": "Activate on edge triggers",
+                "options": [
+                    {"id": "activate", "desc": "Sidecar", "patterns": [r"計算|エラー|要約なし|曖昧"]},
+                    {"id": "bypass", "desc": "KB", "aliases": []},
+                ],
+                "abstention_ids": ["bypass"],
+            },
+        },
+        "rubrics": [
+            {
+                "rubric_id": "op",
+                "rubric": "Operation",
+                "options": [
+                    {"id": "run", "desc": "Run", "patterns": [r"計算|エラー|要約なし"]},
+                    {"id": "clarify", "desc": "Clarify", "aliases": []},
+                ],
+                "abstention_ids": ["clarify"],
+            }
+        ],
+        "numeric_guard": {"units": ["JPY"]},
+    }
+    cfg_path = tmp_path / "edge_cfg.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    # Startup validation: backend_policy=readout_1tok and >8-option auto rubric without student_dir are rejected
+    bad_pol = tmp_path / "bad_pol.json"
+    bad_pol.write_text(
+        json.dumps({**cfg, "rubrics": [{"rubric_id": "r", "rubric": "r", "backend_policy": "readout_1tok", "options": [{"id": "a", "desc": "a"}, {"id": "b", "desc": "b"}], "abstention_ids": ["b"]}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, sidecar_config=bad_pol)
+
+    many_opts = [{"id": f"o{i}", "desc": f"opt {i}", "aliases": [f"a{i}"]} for i in range(9)] + [{"id": "clarify", "desc": "c", "aliases": []}]
+    bad_many = tmp_path / "bad_many.json"
+    bad_many.write_text(
+        json.dumps({**cfg, "rubrics": [{"rubric_id": "many", "rubric": "m", "options": many_opts, "abstention_ids": ["clarify"]}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, sidecar_config=bad_many)
+
+    state = serve.GatewayState(kb_dir, "http://127.0.0.1:1", use_dense=False, enable_calc=False, sidecar_config=cfg_path)
+    seen_payloads: list[dict] = []
+    mode = ["reasoning_only"]
+
+    def _fake_upstream(_path: str, payload: dict):
+        seen_payloads.append(payload)
+        if any("リモートワーク" in str(m.get("content", "")) for m in payload.get("messages", [])):
+            return 200, {}, json.dumps({"choices": [{"message": {"content": "週4日です"}}]}, ensure_ascii=False).encode("utf-8")
+        if mode[0] == "reasoning_only":
+            # Empty content + leaked reasoning_content must NOT be treated as user summary
+            return 200, {}, json.dumps({"choices": [{"message": {"content": "", "reasoning_content": "777 JPY internal thought"}}]}).encode("utf-8")
+        return 200, {}, json.dumps({"choices": [{"message": {"content": "Verified 777 JPY."}}]}).encode("utf-8")
+
+    state.upstream_post_json = _fake_upstream  # type: ignore[method-assign]
+    httpd, _thr, stop_ev = serve.start_server(state, port=0)
+    try:
+        port = httpd.server_address[1]
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+
+        def _post(body: dict) -> tuple[int, dict[str, str], dict]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, {k.lower(): v for k, v in resp.headers.items()}, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, {k.lower(): v for k, v in e.headers.items()}, json.loads(e.read().decode("utf-8"))
+
+        # 1. reasoning_content-only upstream falls back cleanly + skill_file injected as system message
+        st1, h1, b1 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "計算して"}]})
+        assert st1 == 200
+        assert h1["x-kestrom-sidecar-guard"] == "fallback"
+        assert b1["choices"][0]["message"]["content"] == "Fallback 777 JPY."
+        assert seen_payloads[-1]["messages"][0] == {"role": "system", "content": "SIDECAR_SKILL_SYSTEM_RULE"}
+
+        # 2. summarize=False skips upstream LLM and sets guard=none
+        n_before = len(seen_payloads)
+        st2, h2, b2 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "要約なしで"}]})
+        assert st2 == 200 and len(seen_payloads) == n_before
+        assert h2["x-kestrom-sidecar"] == "ok" and h2["x-kestrom-sidecar-guard"] == "none"
+        assert b2["choices"][0]["message"]["content"] == "Fixed: 500 JPY."
+
+        # 3. Phase 1 abstention -> guard=none
+        st3, h3, _b3 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "曖昧です"}]})
+        assert st3 == 200 and h3["x-kestrom-sidecar"] == "clarification_required" and h3["x-kestrom-sidecar-guard"] == "none"
+
+        # 4. Sidecar engine error -> sidecar=error, guard=none
+        st4, h4, b4 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "エラー確認"}]})
+        assert st4 == 200 and h4["x-kestrom-sidecar"] == "error" and h4["x-kestrom-sidecar-guard"] == "none"
+        assert "failed" in b4["choices"][0]["message"]["content"].lower()
+
+        # 5. Post-activation runtime exception (deleted host_state_file) returns HTTP 502 instead of dropping connection
+        host_state.unlink()
+        st5, h5, b5 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "計算して"}]})
+        assert st5 == 502 and h5["x-kestrom-sidecar"] == "error" and h5["x-kestrom-sidecar-guard"] == "none"
+        assert "failed" in b5["error"].lower()
+
+        # 6. Phase 0 activation exception falls back to normal KB path without breaking non-sidecar queries
+        def _broken_activate(_entry):
+            raise RuntimeError("boom in phase 0")
+
+        state.sidecar_runner.should_activate = _broken_activate  # type: ignore[method-assign]
+        st6, h6, b6 = _post({"model": "kestrom-kb", "messages": [{"role": "user", "content": "リモートワークの上限は？"}]})
+        assert st6 == 200
+        assert "x-kestrom-sidecar" not in h6
+        assert h6["x-kestrom-kb-band"] != "sidecar"
+        assert "週4日" in b6["choices"][0]["message"]["content"]
     finally:
         stop_ev.set()
         httpd.shutdown()
