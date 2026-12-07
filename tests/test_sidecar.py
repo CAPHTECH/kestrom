@@ -289,6 +289,31 @@ def test_the_exec_request_is_the_documented_one(tmp_path):
     assert req["host_state"] == {"series": [1.0]} and req["questions"]["input_text"] == "load at least 50 kW"
 
 
+def test_the_skill_is_read_only_after_the_gate(tmp_path):
+    echo = tmp_path / "echo.py"
+    echo.write_text("print('{\"facts\": [\"x\"]}')\n", encoding="utf-8")
+    skill = tmp_path / "skill.md"
+    skill.write_bytes("Read the asset first.\n".encode("utf-8"))
+    seen = []
+
+    def logits(sys_msg, user_msg, letters):
+        seen.append(sys_msg)
+        return [1.0] + [0.0] * (len(letters) - 1)
+
+    def readout(rid, *opts):
+        return {"rubric_id": rid, "rubric": rid, "abstention_ids": [opts[-1]], "backend_policy": "readout_1tok",
+                "options": [{"id": i, "desc": i} for i in opts]}
+
+    cfg = {"command": [sys.executable, str(echo)], "skill_file": "skill.md", "rubrics": [readout("intent", "load", "clarify")],
+           "gate": {"mode": "rules", "rubric": readout("gate", "activate", "bypass")}}
+    (tmp_path / "cfg.json").write_text(json.dumps(cfg), encoding="utf-8")
+    runner = sidecar.SidecarRunner.from_config(tmp_path / "cfg.json", logit_fn=logits)
+    res = runner.run({"id": "a", "text": "load now"})
+    assert res["activated"] and res["sidecar"]["skill_sha256"] == hashlib.sha256(skill.read_bytes()).hexdigest()
+    assert [m.startswith("Read the asset first.") for m in seen] == [False, True]  # the gate's readout, then Phase 1
+    assert runner.skill_text == "Read the asset first.\n"
+
+
 def test_host_state_id_wins_and_engine_errors_stay_out_of_the_text(tmp_path):
     host = tmp_path / "host.json"
     host.write_text(json.dumps({"series": [1.0]}), encoding="utf-8")

@@ -15,7 +15,9 @@ Commands (Experimental):
   kestrom decision inspect SPEC.json [--student DIR] [--out OUT.json]
       validate a decision spec, print deterministic rubric hashes and recommended backends (exit 1 on mismatch)
   kestrom decision run SPEC.json INPUTS.json OUT.jsonl [--model MODEL] [--backend POLICY] [--student DIR] [--probe FILE] [--probe-layer L]
-      run deterministic closed-choice classification over INPUTS.json and write deterministic OUT.jsonl
+                       [--skill FILE]
+      run deterministic closed-choice classification over INPUTS.json and write deterministic OUT.jsonl; `--skill` (and a
+      request's `skill` string) is text `readout_1tok` reads before the rubric (`rubric_sha256` stays the rubric's)
 """
 from __future__ import annotations
 
@@ -140,6 +142,10 @@ def validate_request(req: dict[str, Any]) -> dict[str, Any]:
     if unknown_abs:
         raise ValueError(f"abstention_ids not in options: {unknown_abs}")
 
+    skill = req.get("skill")
+    if skill is not None and not isinstance(skill, str):
+        raise ValueError("skill must be a string")
+
     backend_policy = req.get("backend_policy", "auto")
     if backend_policy != "auto" and backend_policy not in BACKENDS:
         raise ValueError(f"unsupported backend_policy {backend_policy!r}")
@@ -154,6 +160,7 @@ def validate_request(req: dict[str, Any]) -> dict[str, Any]:
         "context": req.get("context") if isinstance(req.get("context"), dict) else {},
         "backend_policy": backend_policy,
         "rules_dsl": req.get("rules_dsl"),
+        "skill": skill or None,
     }
 
 
@@ -541,16 +548,20 @@ class Readout1TokBackend:
             )
         r_hash = rubric_hash(req["rubric_id"], req["rubric"], req["options"], req["abstention_ids"])
         sys_msg, letters = _format_readout_prompt(req["rubric"], req["options"])
+        cache_key = r_hash
+        if req["skill"]:  # read before the rubric; its own cache, the rubric's hash unchanged
+            sys_msg = f"{req['skill'].strip()}\n\n{sys_msg}"
+            cache_key = f"{r_hash}+{hashlib.sha256(req['skill'].encode('utf-8')).hexdigest()}"
         user_msg = f"Input:\n{normalize_text(req['input_text'])}"
 
         if self.logit_fn is not None:
-            if r_hash not in self._cache_registry:
-                self._cache_registry[r_hash] = {"sys_msg": sys_msg, "letters": letters, "hits": 0}
+            if cache_key not in self._cache_registry:
+                self._cache_registry[cache_key] = {"sys_msg": sys_msg, "letters": letters, "hits": 0}
             else:
-                self._cache_registry[r_hash]["hits"] += 1
+                self._cache_registry[cache_key]["hits"] += 1
             raw_scores = [float(x) for x in self.logit_fn(sys_msg, user_msg, letters)]
         else:
-            raw_scores = self._score_letters_mlx(r_hash, sys_msg, user_msg, letters)
+            raw_scores = self._score_letters_mlx(cache_key, sys_msg, user_msg, letters)
 
         if len(raw_scores) != len(req["options"]):
             raise ValueError(f"logit_fn returned {len(raw_scores)} scores for {len(req['options'])} options")
@@ -925,7 +936,9 @@ def run_cli(*argv: str) -> None:
     p.add_argument("--student", default=None, help="Optional encoder_student directory")
     p.add_argument("--probe", default=None, help="Optional probe .npz path")
     p.add_argument("--probe-layer", type=int, default=None, help="Optional decoder layer index for probe")
+    p.add_argument("--skill", default=None, help="Optional UTF-8 text file the readout reads before each rubric")
     args = p.parse_args(argv)
+    skill = Path(args.skill).read_text(encoding="utf-8") if args.skill else None
 
     rubrics = {r["rubric_id"]: r for r in _load_spec_rubrics(args.spec)}
     default_rubric = next(iter(rubrics.values()))
@@ -955,6 +968,7 @@ def run_cli(*argv: str) -> None:
                 "input_text": entry["text"],
                 "context": entry.get("context", {}),
                 "backend_policy": entry.get("backend_policy", args.backend),
+                "skill": skill,
             }
             res = router.decide(req)
             row = {"id": entry.get("id"), **res}
