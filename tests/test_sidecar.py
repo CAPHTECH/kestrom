@@ -101,6 +101,13 @@ def test_verify_numeric_fidelity_allows_authorized_and_catches_hallucinations():
     assert sidecar.verify_numeric_fidelity("peak 20.0 kW", [20.0], allowed_texts=["peak 20.0 kW"], units=units)["passed"] is True
     swapped = sidecar.verify_numeric_fidelity("peak 20.0 MW", [20.0], allowed_texts=["peak 20.0 kW"], units=units)
     assert swapped["unverified_tokens"] == ["20.0MW"]
+    # ignore_patterns are read without case, as forbidden_patterns are
+    assert sidecar.verify_numeric_fidelity("Substation-9 had 3 cases", [3], ignore_patterns=(r"substation-9",))["passed"] is True
+    # A number written with % passes when its hundredth is authorized, to the decimals it is written with
+    assert sidecar.verify_numeric_fidelity("coverage 90% (0.9)", [0.9])["passed"] is True
+    assert sidecar.verify_numeric_fidelity("coverage 90 ％", [0.9])["passed"] is True
+    assert sidecar.verify_numeric_fidelity("coverage 80%, 90.5%", [0.9])["unverified_tokens"] == ["80", "90.5"]
+    assert sidecar.verify_numeric_fidelity("share 42%", [42])["passed"] is True
 
     # Forbidden probability claim must fail even if number matches
     res_forbid = sidecar.verify_numeric_fidelity(
