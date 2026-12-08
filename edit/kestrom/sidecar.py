@@ -28,8 +28,9 @@ the decisions and the literal guard read. Keys:
                      in sidecar_result; the text says only that the engine failed
   post_rubrics       Phase 3 requests on the process's result (input_field: one string field of it; else its whole JSON)
   numeric_guard      units, ignore_patterns, forbidden_patterns: a model summary is kept only if every number in it rounds from
-                     one the process gave, a number with one of `units` only as the sources write it, and every date or time is in
-                     the sources; else the process's fallback_text is written (it is not itself checked)
+                     one the process gave (one written with % also when its hundredth does), a number with one of `units` only as
+                     the sources write it, and every date or time is in the sources; else the process's fallback_text is written
+                     (it is not itself checked). Both pattern lists are read without case
   decision           model, student_dir, probe_file, probe_layer: the backends the rubrics may use
   skill_file         a UTF-8 text the model reads only once the gate has activated: before each Phase 1 readout rubric and as
                      the system turn of the Phase 4 summary; recorded as skill_sha256 (never in a bypassed prompt's context)
@@ -177,9 +178,10 @@ def extract_literal_conditions(
     return {"status": "ok", "conditions": conditions, "verified_spans": verified_spans}
 
 
-def _rounds_to(value: float, literal: str, allowed: Sequence[float]) -> bool:
-    """Whether `literal` is one of `allowed` written to its own number of decimals (42.0 as `42`, 12.3457 as `12.35`)."""
-    places = len(literal.split(".", 1)[1]) if "." in literal else 0
+def _rounds_to(value: float, literal: str, allowed: Sequence[float], shift: int = 0) -> bool:
+    """Whether `literal` is one of `allowed` written to its own number of decimals (42.0 as `42`, 12.3457 as `12.35`); with
+    `shift`, `value` is the literal moved that many places (a percent: 0.9 as `90`)."""
+    places = (len(literal.split(".", 1)[1]) if "." in literal else 0) + shift
     return any(abs(a - value) <= 0.5 * 10 ** -places * (1 + 1e-9) for a in allowed)
 
 
@@ -195,8 +197,9 @@ def verify_numeric_fidelity(
     """Check every number written in `text` (NFKC) against the authorized ones. A number passes when it is an authorized
     number rounded to the decimals it is written with; with `units`, a number written with one of them passes only when the
     same number with the same unit is written in `allowed_texts`. A date or a time passes only when `allowed_texts` holds
-    it; a number word (`twelve`, `三十`) never passes, nor do digits not read as a number (`5,6`, `x7`). Hashes and ids (hex
-    holding a letter) and `ignore_patterns` are left out."""
+    it; a number word (`twelve`, `三十`) never passes, nor do digits not read as a number (`5,6`, `x7`). A number written
+    with `%` also passes when its hundredth is authorized (`90%` for 0.9). Hashes and ids (hex holding a letter) and
+    `ignore_patterns` (read without case, as `forbidden_patterns` are) are left out."""
     norm = decision.normalize_text(text)
     sources = [decision.normalize_text(t) for t in allowed_texts]
     unverified: list[str] = []
@@ -204,8 +207,9 @@ def verify_numeric_fidelity(
         if not any(m.group(0) in t for t in sources):
             unverified.append(m.group(0))
     cleaned = re.sub(_DATE_TIME, " ", norm)
-    for pat in (_HEX_ID, *ignore_patterns):
-        cleaned = re.sub(pat, " ", cleaned)
+    cleaned = re.sub(_HEX_ID, " ", cleaned)
+    for pat in ignore_patterns:
+        cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
     unverified += [m.group(0) for m in re.finditer(_NUMBER_WORDS, cleaned, flags=re.IGNORECASE)]
 
     allowed = [float(x) for x in allowed_numbers]
@@ -223,7 +227,8 @@ def verify_numeric_fidelity(
         literal = m.group(0)
         value = float(literal.replace(",", ""))
         u = with_unit.match(cleaned, m.start()) if with_unit is not None else None
-        ok = _rounds_to(value, literal, allowed_pairs.get(u.group("unit"), []) if u else allowed)
+        ok = _rounds_to(value, literal, allowed_pairs.get(u.group("unit"), []) if u else allowed) or (
+            u is None and re.match(r"\s*%", cleaned[m.end():]) is not None and _rounds_to(value / 100, literal, allowed, 2))
         if not ok:
             unverified.append(literal + (u.group("unit") if u else ""))
     unverified += re.findall(r"\d+", re.sub(_NUM, " ", cleaned))  # digits no number reading covers (`5,6`, `x7`)
